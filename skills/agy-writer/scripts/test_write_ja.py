@@ -76,7 +76,7 @@ import json, os, pathlib, sys
 args = sys.argv[1:]
 with pathlib.Path(os.environ['TEST_ARGS']).with_suffix('.jsonl').open('a') as f:
     f.write(json.dumps(args) + '\n')
-if args[args.index('--model') + 1].startswith('gemini-4-argon-'):
+if args[args.index('--model') + 1].startswith(('gemini-4-hydrogen-', 'gemini-4-argon-')):
     print(json.dumps({'status':'ERROR','error':os.environ['QUOTA_ERROR'],'response':''}))
     raise SystemExit(int(os.environ['PRIMARY_EXIT']))
 print(os.environ['TEST_RESPONSE'])
@@ -95,6 +95,7 @@ raise SystemExit(int(os.environ.get('TEST_EXIT','0')))
                 self.assertEqual(metadata['model_requested'], writer.MODEL)
                 self.assertEqual([a['model'] for a in metadata['attempts']], [writer.MODEL, writer.FALLBACK_MODEL])
                 self.assertEqual(metadata['attempts'][0]['status'], 'quota_exhausted')
+                self.assertEqual(metadata['fallback_reason'], 'hydrogen_quota_exhausted')
                 self.assertEqual(json.loads((run/'primary-response.json').read_text())['status'], 'ERROR')
                 self.assertTrue((run/'primary-stderr.log').exists())
                 self.assertEqual(self.output.read_text(), 'Flash document')
@@ -103,6 +104,14 @@ raise SystemExit(int(os.environ.get('TEST_EXIT','0')))
                 for call in calls:
                     self.assertIn('--new-project', call)
                     self.assertEqual(call[call.index('--effort')+1], 'high')
+
+    def test_explicit_argon_keeps_its_quota_fallback(self):
+        self.quota_fake()
+        code, result = self.run_cli('draft', ['--model', 'gemini-4-argon-high',
+                                   '--packet', str(self.packet), '--out', str(self.output)], 'Flash document')
+        self.assertEqual((code, result['model_used']), (0, writer.FALLBACK_MODEL))
+        metadata = json.loads((Path(result['run_dir'])/'run.json').read_text())
+        self.assertEqual(metadata['fallback_reason'], 'argon_quota_exhausted')
 
     def test_no_fallback_for_other_errors_or_opt_out(self):
         for error, extra in [('Unauthorized', []), ('Invalid model selection', []),
@@ -222,7 +231,7 @@ raise SystemExit(int(os.environ.get('TEST_EXIT','0')))
 
     def test_terminal_error_with_hung_exit_still_falls_back(self):
         self.transport_fake("model = sys.argv[sys.argv.index('--model') + 1]\n"
-                            "if model.startswith('gemini-4-argon-'):\n"
+                            "if model.startswith(('gemini-4-hydrogen-', 'gemini-4-argon-')):\n"
                             " print(json.dumps({'status':'ERROR','error':'Individual quota reached.'}), flush=True)\n"
                             " time.sleep(30)\n"
                             "print(json.dumps({'status':'SUCCESS','response':'Fallback document'}))\n")

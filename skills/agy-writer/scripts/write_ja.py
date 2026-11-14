@@ -14,8 +14,9 @@ import time
 from datetime import datetime, timezone
 
 
-MODEL = "gemini-4-argon-high"
+MODEL = "gemini-4-hydrogen-high"
 FALLBACK_MODEL = "gemini-3.8-flash-high"
+QUOTA_FALLBACK_PREFIXES = ("gemini-4-hydrogen-", "gemini-4-argon-")
 
 
 def read_text(path):
@@ -113,7 +114,7 @@ def make_parser():
     for operation in ("chapters", "draft", "repair"):
         command = commands.add_parser(operation)
         command.add_argument("--model", default=MODEL)
-        command.add_argument("--no-fallback", action="store_true", help="disable Argon quota fallback to Flash High")
+        command.add_argument("--no-fallback", action="store_true", help="disable Hydrogen/Argon quota fallback to Flash High")
         command.add_argument("--timeout", type=int, default=1200, help="generation seconds per attempt; default 1200; incomplete output is never published")
         command.add_argument("--writer", default="agy-writer", help="writer executable, without shell arguments")
         command.add_argument("--profile", type=Path, help="optional extra style instructions for this request")
@@ -201,13 +202,13 @@ def run_writer(command, run, timeout):
 
 
 def generate(args, run, record, prompt):
-    """Use a fresh conversation per attempt; retry Argon quota errors once."""
+    """Use a fresh conversation per attempt; retry Hydrogen/Argon quota errors once."""
     started = time.monotonic()
     record.update(status="running", model_requested=args.model, effort="high", attempts=[])
     record.setdefault("started_at", datetime.now(timezone.utc).isoformat())
     (run / "prompt.md").write_text(prompt, encoding="utf-8")
     models = [args.model]
-    if args.model.startswith("gemini-4-argon-") and not args.no_fallback:
+    if args.model.startswith(QUOTA_FALLBACK_PREFIXES) and not args.no_fallback:
         models.append(FALLBACK_MODEL)
     save_json(run / "run.json", record)
     try:
@@ -230,7 +231,8 @@ def generate(args, run, record, prompt):
                     raise ValueError("CLI returned partial output after print timeout; document was not published")
                 if index == 0 and len(models) > 1 and quota_exhausted(response):
                     attempt["status"] = "quota_exhausted"
-                    record["fallback_reason"] = "argon_quota_exhausted"
+                    family = "hydrogen" if args.model.startswith("gemini-4-hydrogen-") else "argon"
+                    record["fallback_reason"] = f"{family}_quota_exhausted"
                     for key, filename in (("response", "response.json"), ("stderr", "stderr.log")):
                         saved = "primary-" + filename
                         (run / filename).rename(run / saved)
