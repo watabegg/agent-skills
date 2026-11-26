@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ("tex-course-report", "create-implementation-plan", "agy-writer", "ealps-moodle-operator", "luna-impl", "pencil-pencli", "prepare-invoice-email", "prepare-pr",
           "semantic-commit-ja", "shinshu-portal-auth", "sync-teams-attendance", "web-perf")
-SKILLS += ("bass-tab-from-photos",)
+SKILLS += ("bass-tab-from-photos", "html-report-delivery")
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
 
 
@@ -46,6 +46,7 @@ def main():
     parser.add_argument("--codex-home", type=Path, default=Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")))
     parser.add_argument("--shared-skills", type=Path, default=Path.home() / ".agents/skills")
     parser.add_argument("--claude-home", type=Path, default=Path.home() / ".claude")
+    parser.add_argument("--agy-skills-dir", type=Path, default=Path.home() / ".gemini/skills", help="agy shared skills directory (HTML delivery companion only)")
     parser.add_argument("--apply", action="store_true", help="install; without this, print the plan")
     parser.add_argument("--only", nargs="+", choices=SKILLS, help="sync only the named skills")
     parser.add_argument("--writer-runtime", action="store_true", help="also sync the agy-writer launcher and workspace")
@@ -74,7 +75,15 @@ def main():
                 link.symlink_to(target)
             if digest(source) != digest(target) or link.resolve() != target.resolve():
                 raise RuntimeError(f"Installed verification failed: {name}")
-        rows.append({"skill": name, "source": str(source), "target": str(target), "claude": str(link)})
+        row = {"skill": name, "source": str(source), "target": str(target), "claude": str(link)}
+        if name == "html-report-delivery":
+            agy_target = args.agy_skills_dir / name
+            if args.apply:
+                replace_skill(source, agy_target)
+                if digest(source) != digest(agy_target):
+                    raise RuntimeError(f"agy installation verification failed: {name}")
+            row["agy"] = str(agy_target)
+        rows.append(row)
     result = {"applied": args.apply, "skills": rows}
     if args.writer_runtime:
         installed = args.codex_home / "skills/agy-writer"

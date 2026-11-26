@@ -23,6 +23,7 @@
 ├── README.md
 └── skills/
     ├── create-implementation-plan/
+    ├── html-report-delivery/
     ├── agy-writer/
     ├── semantic-commit-ja/
     ├── pencil-pencli/
@@ -70,6 +71,12 @@ Skill を入れ替えたので、再読み込みが必要か確認して。
 ```
 
 ## 各 Skill の説明
+
+### `html-report-delivery`
+
+HTMLレポート完成後に、正本のローカルフルパスと既存Tailscale Serveの閲覧URLを返します。保存先未指定時は `~/reports` を使い、リポジトリや他スキルの保存先・検証・回答順序を優先します。必要に応じて画像込みの専用バンドルを複製し、短い閲覧用パスを作れます。
+
+`python3 scripts/sync_installed_skills.py --only html-report-delivery --apply` でCodex・Claude・agyへ配置します。常用する場合は各エージェントのグローバルルールにも、HTMLレポート完成時にこのスキルを併用する指示を追加します。
 
 ### `agy-writer`
 
