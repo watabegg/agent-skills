@@ -25,6 +25,7 @@
     ├── create-implementation-plan/
     ├── html-report-delivery/
     ├── agy-writer/
+    ├── japanese-explanation/
     ├── semantic-commit-ja/
     ├── pencil-pencli/
     ├── ealps-moodle-operator/
@@ -77,6 +78,12 @@ Skill を入れ替えたので、再読み込みが必要か確認して。
 HTMLレポート完成後に、正本のローカルフルパスと既存Tailscale Serveの閲覧URLを返します。保存先未指定時は `~/reports` を使い、リポジトリや他スキルの保存先・検証・回答順序を優先します。必要に応じて画像込みの専用バンドルを複製し、短い閲覧用パスを作れます。
 
 `python3 scripts/sync_installed_skills.py --only html-report-delivery --apply` でCodex・Claude・agyへ配置します。常用する場合は各エージェントのグローバルルールにも、HTMLレポート完成時にこのスキルを併用する指示を追加します。
+
+### `japanese-explanation`
+
+技術的な相談や調査結果を、何が動き、何と何を比べ、その結果どうなるかが伝わる日本語で説明します。Claude・Codexが直接書く返答と、Geminiへ任せる文書で同じ文体の見本を使います。
+
+`agy-writer` には自動挿入されません。文書への適用が必要な場合は `--profile <file>` で追加します。短い返答のためにGeminiを追加で呼ぶ必要はありません。
 
 ### `agy-writer`
 

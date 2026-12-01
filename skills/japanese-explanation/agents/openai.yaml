@@ -1,0 +1,4 @@
+interface:
+  display_name: "技術説明の日本語"
+  short_description: "原因・動作・判断を具体的に書き、開発者が読み進めやすい日本語に整える"
+  default_prompt: "$japanese-explanation を使って、技術的な内容を具体的で読みやすい日本語で説明してください。"
