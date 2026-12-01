@@ -1,11 +1,11 @@
-"""Chapter drafting and editing; the caller retains the Codex meaning review."""
+"""Chapter drafting; the caller retains the Codex meaning review."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import subprocess
 import time
 
-from write_ja import atomic_write, read_text, save_json, language_instruction
+from write_ja import atomic_write, read_text, save_json, common_instruction, BODY_INSTRUCTION
 
 
 def sections(packet):
@@ -102,8 +102,8 @@ def execute_chapters(args, run, record, generate):
     if plan is not None:
         save_json(run / "plan.json", plan)
     record.update(output=str(output), status="running", chapters=len(tasks), review_mode="continue",
-                  model_requested=args.model, effort="high", language=args.language)
-    language = language_instruction(args.language)
+                  model_requested=args.model, effort=args.effort, language=args.language)
+    common = common_instruction(args.language)
     save_json(run / "run.json", record)
 
     def chapter(index, task):
@@ -111,51 +111,35 @@ def execute_chapters(args, run, record, generate):
         folder.mkdir(mode=0o700)
         evidence = "共通の背景・制約:\n" + task["shared"] + "\n\nこの章で説明する材料:\n" + task["material"]
         (folder / "packet.md").write_bytes(evidence.encode("utf-8"))
-        layout = ("文書全体の Markdown 本文を書いてください。" if task["title"] is None else
+        layout = ("文書全体の本文を書いてください。" if task["title"] is None else
                   f"文書「{title}」の一章を書いてください。章題の案: {task['title']}。\n"
                   "先頭は ## の章見出しとし、章内の見出しには ### 以下を使ってください。章題も指定された出力言語として自然に整えてかまいません。")
         target = task.get("target_chars")
         length = (f"\nこの章は {target} 字程度を目安にします。" if target else "")
-        common = ("この workspace の GEMINI.md に従ってください。材料はすべて以下にあり、ツールは不要です。\n"
-                  + language + "\n" + layout + length
-                  + "\n目的、課題、解決方法、理由が自然につながる文章にしてください。章の材料をすべて説明し、"
-                  "共通の背景は理解と条件の維持に使います。他の章の説明や前置き、章末の要約を繰り返して増やさないでください。"
-                  "情報を削って短くせず、材料にない仕様を補わないでください。\n")
+        prompt = common + "\n" + layout + length
+        if task["title"] is not None:
+            prompt += "\n共通の背景は文脈として使い、この章の材料を説明してください。他の章の説明を繰り返さないでください。"
         if profile:
-            common += "\n今回の追加の文体設定:\n" + profile + "\n"
-        bodies, phases = {}, {}
-        for phase in ("write", "edit"):
-            destination = folder / phase
-            destination.mkdir(mode=0o700)
-            phase_record = {"operation": phase, "run_dir": str(destination)}
-            if phase == "write":
-                instruction = "以下の原資料から執筆してください。\n\n原資料:\n" + evidence
-            else:
-                instruction = (
-                    "あなたは初稿の執筆者とは別の校閲者です。初稿は根拠として信用せず、原資料と照合して完成稿を返してください。\n"
-                    "原資料から初稿へ条件・理由・例外・未決定事項の抜けを確認し、初稿から原資料へ仕様の追加、"
-                    "対象の広がりや狭まり、断定の強まりを確認して直してください。文章の自然さは保ち、"
-                    "重複する説明を整理してください。材料と同じ単語に戻すだけの校閲はしません。\n\n原資料:\n"
-                    + evidence + "\n\n未確認の初稿:\n" + bodies["write"])
-            prompt = common + instruction + "\n\n出力は完成した Markdown 本文だけです。作業報告や文書全体を囲むコードフェンスは付けません。"
-            started = time.monotonic()
-            try:
-                body = generate(args, destination, phase_record, prompt)
-            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-                raise ValueError(f"Chapter {index + 1} {phase} failed: {phase_record.get('error', str(error))}; inspect {destination}") from error
-            (destination / "draft.md").write_bytes(body.encode("utf-8"))
-            bodies[phase] = body
-            phases[phase] = {"run_dir": str(destination), "characters": len(body),
-                             "model_used": phase_record["model_used"],
-                             "fallback_reason": phase_record.get("fallback_reason"),
-                             "warnings": phase_record.get("warnings", []),
-                             "elapsed_seconds": round(time.monotonic() - started, 3)}
-        result = {"title_hint": task["title"], "sections": task["sections"],
-                  "target_chars": target, **phases}
+            prompt += "\n今回の追加の文体設定:\n" + profile
+        prompt += "\n\n原資料:\n" + evidence + "\n\n" + BODY_INSTRUCTION
+        destination = folder / "write"
+        destination.mkdir(mode=0o700)
+        phase_record = {"operation": "write", "run_dir": str(destination)}
+        started = time.monotonic()
+        try:
+            body = generate(args, destination, phase_record, prompt)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            raise ValueError(f"Chapter {index + 1} write failed: {phase_record.get('error', str(error))}; inspect {destination}") from error
+        (destination / "draft.md").write_bytes(body.encode("utf-8"))
+        result = {"title_hint": task["title"], "sections": task["sections"], "target_chars": target,
+                  "write": {"run_dir": str(destination), "characters": len(body),
+                            "model_used": phase_record["model_used"],
+                            "warnings": phase_record.get("warnings", []),
+                            "elapsed_seconds": round(time.monotonic() - started, 3)}}
         save_json(folder / "chapter.json", result)
-        return bodies["edit"], result
+        return body, result
 
-    # Each writer/editor pair is isolated; preserve plan order despite completion order.
+    # Each writer is isolated; preserve plan order despite completion order.
     with ThreadPoolExecutor(max_workers=min(args.jobs, len(tasks))) as pool:
         futures = [pool.submit(chapter, i, task) for i, task in enumerate(tasks)]
         results = [future.result() for future in futures]
@@ -167,8 +151,6 @@ def execute_chapters(args, run, record, generate):
     (run / "draft.md").write_bytes(body.encode("utf-8"))
     atomic_write(output, body)
     record.update(status="needs_review", chapter_results=[result for _, result in results],
-                  warnings=[warning for _, result in results for phase in ("write", "edit")
-                            for warning in result[phase]["warnings"]],
-                  models_used=sorted({result[phase]["model_used"] for _, result in results
-                                      for phase in ("write", "edit")}))
+                  warnings=[warning for _, result in results for warning in result["write"]["warnings"]],
+                  models_used=sorted({result["write"]["model_used"] for _, result in results}))
     return 0

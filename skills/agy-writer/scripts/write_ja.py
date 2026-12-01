@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write technical documents with agy-writer; stdout is a compact result, not prose."""
+"""Write human-facing final documents; stdout is a compact result, not prose."""
 
 import argparse
 import difflib
@@ -14,9 +14,17 @@ import time
 from datetime import datetime, timezone
 
 
-MODEL = "gemini-4-hydrogen-high"
-FALLBACK_MODEL = "gemini-3.8-flash-high"
-QUOTA_FALLBACK_PREFIXES = ("gemini-4-hydrogen-", "gemini-4-argon-")
+MODEL = "gemini-4-hydrogen-low"
+BODY_INSTRUCTION = "完成した本文だけを返し、作業報告や文書全体を囲むコードフェンスは付けません。"
+
+
+def model_effort(model, effort=None):
+    suffix = model.rsplit("-", 1)[-1]
+    if suffix not in {"low", "medium", "high", "xhigh"}:
+        raise ValueError("Model ID must end in -low, -medium, -high or -xhigh to determine effort")
+    if effort is not None and effort != suffix:
+        raise ValueError(f"--effort {effort} does not match model ID {model} (effort {suffix})")
+    return suffix
 
 
 def read_text(path):
@@ -113,9 +121,10 @@ def make_parser():
     commands = parser.add_subparsers(dest="operation", required=True)
     for operation in ("chapters", "draft", "repair"):
         command = commands.add_parser(operation)
-        command.add_argument("--model", default=MODEL)
-        command.add_argument("--no-fallback", action="store_true", help="disable Hydrogen/Argon quota fallback to Flash High")
-        command.add_argument("--timeout", type=int, default=1200, help="generation seconds per attempt; default 1200; incomplete output is never published")
+        command.add_argument("--model", default=None if operation == "repair" else MODEL,
+                             help="repair inherits the parent run's model_requested when omitted")
+        command.add_argument("--effort", choices=("low", "medium", "high", "xhigh"), help="must match model ID suffix; inferred when omitted")
+        command.add_argument("--timeout", type=int, default=1200, help="generation seconds; default 1200; incomplete output is never published")
         command.add_argument("--writer", default="agy-writer", help="writer executable, without shell arguments")
         command.add_argument("--profile", type=Path, help="optional extra style instructions for this request")
         command.add_argument("--language", help="output language name/code; follows packet instructions by default")
@@ -136,8 +145,15 @@ def language_instruction(language):
         return "出力言語は原資料の指定に従い、指定がなければ日本語にしてください。"
     if not isinstance(language, str) or not language.strip() or "\n" in language or "\r" in language:
         raise ValueError("Output language must be a non-empty single line")
-    return (f"文書の出力言語: {language.strip()}。本文と見出しをこの言語で書き、"
-            "原資料や作業指示の言語に引きずられないでください。校閲と修正でもこの出力言語を維持します。")
+    return f"文書の出力言語: {language.strip()}。本文と見出しをこの言語で書いてください。"
+
+
+def common_instruction(language):
+    return (language_instruction(language)
+            + "読者・目的は原資料の指定に従ってください。事実・提案・推測・未確認事項を区別し、"
+            "判断理由、数値、条件、例外、識別子を保持してください。材料にない主張・仕様・保証・検証結果を足さず、"
+            "内容を省かないでください。文体・章構成・形式は原資料の指定に従い、"
+            "誰が何をするかが分かる自然な文章にしてください。ツールは不要です。")
 
 
 def quota_exhausted(response):
@@ -202,71 +218,68 @@ def run_writer(command, run, timeout):
 
 
 def generate(args, run, record, prompt):
-    """Use a fresh conversation per attempt; retry Hydrogen/Argon quota errors once."""
+    """Use one fresh conversation; preserve evidence on every failure."""
     started = time.monotonic()
-    record.update(status="running", model_requested=args.model, effort="high", attempts=[])
+    effort = model_effort(args.model, args.effort)
+    attempt = {"model": args.model, "effort": effort, "status": "running",
+               "response": "response.json", "stderr": "stderr.log"}
+    record.update(status="running", model_requested=args.model, effort=effort, attempts=[attempt])
     record.setdefault("started_at", datetime.now(timezone.utc).isoformat())
     (run / "prompt.md").write_text(prompt, encoding="utf-8")
-    models = [args.model]
-    if args.model.startswith(QUOTA_FALLBACK_PREFIXES) and not args.no_fallback:
-        models.append(FALLBACK_MODEL)
     save_json(run / "run.json", record)
+    command = [args.writer, "--new-project", "--model", args.model, "--effort", effort,
+               "--output-format", "json", "--print-timeout", "0", "-p", prompt]
     try:
-        for index, model in enumerate(models):
-            attempt = {"model": model, "effort": "high", "status": "running",
-                       "response": "response.json", "stderr": "stderr.log"}
-            record["attempts"].append(attempt)
-            command = [args.writer, "--new-project", "--model", model, "--effort", "high",
-                       "--output-format", "json", "--print-timeout", "0", "-p", prompt]
-            attempt_started = time.monotonic()
-            save_json(run / "run.json", record)
-            try:
-                returncode, warning = run_writer(command, run, args.timeout)
-                attempt["returncode"] = returncode
-                if warning:
-                    attempt["warning"] = warning
-                    record.setdefault("warnings", []).append(warning)
-                response = read_response(run / "response.json")
-                if "print timeout" in (run / "stderr.log").read_text(encoding="utf-8", errors="replace").lower():
-                    raise ValueError("CLI returned partial output after print timeout; document was not published")
-                if index == 0 and len(models) > 1 and quota_exhausted(response):
-                    attempt["status"] = "quota_exhausted"
-                    family = "hydrogen" if args.model.startswith("gemini-4-hydrogen-") else "argon"
-                    record["fallback_reason"] = f"{family}_quota_exhausted"
-                    for key, filename in (("response", "response.json"), ("stderr", "stderr.log")):
-                        saved = "primary-" + filename
-                        (run / filename).rename(run / saved)
-                        attempt[key] = saved
-                    continue
-                if returncode:
-                    raise ValueError(f"agy-writer exited with {returncode}; inspect stderr.log and response.json")
-                if not isinstance(response, dict) or response.get("status") != "SUCCESS":
-                    raise ValueError("Provider did not report SUCCESS; inspect response.json for the provider error")
-                body = response.get("response")
-                if not isinstance(body, str) or not body.strip():
-                    raise ValueError("agy-writer returned no document")
-                attempt["status"] = "generated"
-                record.update(status="generated", model_used=model,
-                              conversation_id=response.get("conversation_id"), usage=response.get("usage"))
-                return body
-            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-                attempt["status"] = "failed"
-                attempt["error"] = ("agy-writer timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error))
-                raise
-            finally:
-                attempt["elapsed_seconds"] = round(time.monotonic() - attempt_started, 3)
-                save_json(run / "run.json", record)
+        returncode, warning = run_writer(command, run, args.timeout)
+        attempt["returncode"] = returncode
+        if warning:
+            attempt["warning"] = warning
+            record.setdefault("warnings", []).append(warning)
+        response = read_response(run / "response.json")
+        if quota_exhausted(response):
+            raise ValueError(f"Quota exhausted for {args.model}; no automatic retry. "
+                             "Inspect response.json and stderr.log; existing output was preserved.")
+        if "print timeout" in (run / "stderr.log").read_text(encoding="utf-8", errors="replace").lower():
+            raise ValueError("CLI returned partial output after print timeout; document was not published")
+        if returncode:
+            raise ValueError(f"agy-writer exited with {returncode}; inspect stderr.log and response.json")
+        if not isinstance(response, dict) or response.get("status") != "SUCCESS":
+            raise ValueError("Provider did not report SUCCESS; inspect response.json for the provider error")
+        body = response.get("response")
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("agy-writer returned no document")
+        attempt["status"] = "generated"
+        record.update(status="generated", model_used=args.model,
+                      conversation_id=response.get("conversation_id"), usage=response.get("usage"))
+        return body
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        record["status"] = "failed"
-        record["error"] = ("agy-writer timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error))
+        message = "agy-writer timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error)
+        attempt.update(status="failed", error=message)
+        record.update(status="failed", error=message)
         raise
     finally:
-        record.update(elapsed_seconds=round(time.monotonic() - started, 3),
+        attempt["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        record.update(elapsed_seconds=attempt["elapsed_seconds"],
                       finished_at=datetime.now(timezone.utc).isoformat())
         save_json(run / "run.json", record)
 
 
 def execute(args, run, record):
+    if args.operation == "repair":
+        base = json.loads((args.run / "run.json").read_text(encoding="utf-8"))
+        if not isinstance(base, dict) or base.get("status") != "needs_review":
+            raise ValueError("The base run did not produce a draft")
+        if args.model is None:
+            model = base.get("model_requested")
+            if not isinstance(model, str) or not model or "flash" in model.lower():
+                raise ValueError("Cannot inherit parent model_requested (missing, invalid or retired Flash); "
+                                 "specify --model with a supported model ID")
+            try:
+                model_effort(model)
+            except ValueError as error:
+                raise ValueError(f"Cannot inherit parent model_requested: {error}; specify --model") from error
+            args.model = model
+    args.effort = model_effort(args.model, args.effort)
     if args.timeout <= 0:
         raise ValueError("timeout must be positive")
     if args.operation == "chapters":
@@ -282,9 +295,6 @@ def execute(args, run, record):
         draft = ""
         findings = []
     else:
-        base = json.loads((args.run / "run.json").read_text(encoding="utf-8"))
-        if not isinstance(base, dict) or base.get("status") != "needs_review":
-            raise ValueError("The base run did not produce a draft")
         if not isinstance(base.get("output"), str) or not base["output"]:
             raise ValueError("The base run has no output path")
         packet = read_text(args.run / "packet.md")
@@ -303,13 +313,12 @@ def execute(args, run, record):
     language = args.language if args.language is not None else (base.get("language") if args.operation == "repair" else None)
     record["language"] = language
     (run / "packet.md").write_bytes(packet.encode("utf-8"))
-    prompt = "この workspace の GEMINI.md に従って執筆してください。必要な材料はこの依頼に含まれています。ツールは不要です。"
-    prompt += "\n" + language_instruction(language)
+    prompt = common_instruction(language)
     if args.profile:
-        prompt += "\n今回の追加の語彙設定:\n" + read_text(args.profile)
+        prompt += "\n今回の追加の文体設定:\n" + read_text(args.profile)
     prompt += "\n\n原資料:\n" + packet
     if args.operation == "draft":
-        prompt += "\n\n出力: 完成稿の Markdown 本文だけ。文書全体をコードブロックで囲まないでください。"
+        prompt += "\n\n" + BODY_INSTRUCTION
     else:
         prompt += "\n\n修正対象の原稿:\n" + draft
         prompt += "\n\n意味の指摘（配列の先頭を id=0 とする）:\n" + json.dumps(findings, ensure_ascii=False)
@@ -363,7 +372,7 @@ def main():
     record["finished_at"] = datetime.now(timezone.utc).isoformat()
     record["elapsed_seconds"] = round(time.monotonic() - started, 3)
     save_json(run / "run.json", record)
-    fields = ("status", "operation", "output", "run_dir", "chapters", "review_mode", "elapsed_seconds", "changes", "reason", "error", "model_used", "models_used", "fallback_reason", "warnings")
+    fields = ("status", "operation", "output", "run_dir", "chapters", "review_mode", "elapsed_seconds", "changes", "reason", "error", "model_used", "models_used", "warnings")
     print(json.dumps({key: record[key] for key in fields if key in record}, ensure_ascii=False))
     return code
 

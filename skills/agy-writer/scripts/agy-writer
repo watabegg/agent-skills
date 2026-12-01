@@ -1,6 +1,34 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env python3
+"""Launch the document workspace with model-consistent effort."""
+import argparse
+import os
+from pathlib import Path
+import sys
 
-writer_workspace=${AGY_WRITER_DIR:-"$HOME/agy-writer"}
-cd "$writer_workspace"
-exec agy --mode accept-edits --model gemini-4-hydrogen-high --effort high "$@"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from write_ja import MODEL, model_effort
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh"))
+    # Prompt values may themselves look like wrapper options. Forward the print
+    # option and everything after it literally, including a standalone --.
+    argv = sys.argv[1:]
+    boundary = next((i for i, arg in enumerate(argv)
+                     if arg == "--" or arg == "--print" or arg.startswith("--print=")
+                     or arg.startswith("-p")), len(argv))
+    args, remaining = parser.parse_known_args(argv[:boundary])
+    remaining.extend(argv[boundary:])
+    try:
+        effort = model_effort(args.model, args.effort)
+    except ValueError as error:
+        parser.error(str(error))
+    os.chdir(os.environ.get("AGY_WRITER_DIR", Path.home() / "agy-writer"))
+    os.execvp("agy", ["agy", "--mode", "accept-edits", "--model", args.model,
+                      "--effort", effort, *remaining])
+
+
+if __name__ == "__main__":
+    main()

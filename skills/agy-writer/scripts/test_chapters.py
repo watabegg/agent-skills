@@ -11,23 +11,23 @@ SCRIPT = Path(__file__).with_name("write_ja.py")
 FAKE = """#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 prompt = sys.argv[-1]
-phase = 'repair' if '\"replacements\"' in prompt else ('edit' if '未確認の初稿:' in prompt else 'write')
+phase = 'repair' if '\"replacements\"' in prompt else 'write'
 tag = 'A' if 'A_ONLY' in prompt else ('B' if 'B_ONLY' in prompt else 'single')
 event = {'argv':sys.argv[1:], 'phase':phase, 'tag':tag}
 pathlib.Path(os.environ['EVENTS'], str(os.getpid())+'.json').write_text(json.dumps(event))
-if os.environ.get('QUOTA_PRIMARY') and sys.argv[sys.argv.index('--model')+1].startswith(('gemini-4-hydrogen-', 'gemini-4-argon-')):
+if os.environ.get('QUOTA_ERROR'):
     print(json.dumps({'status':'ERROR','error':'Individual quota reached.','response':''}))
     raise SystemExit(1)
 if tag == 'B':
     time.sleep(0.03)
 if os.environ.get('MODIFY_OUTPUT'):
     pathlib.Path(os.environ['MODIFY_OUTPUT']).write_text('USER EDIT')
-if os.environ.get('FAIL_TAG') == tag and phase == 'edit':
+if os.environ.get('FAIL_TAG') == tag and phase == 'write':
     raise SystemExit(9)
 if phase == 'repair':
     body = json.dumps({'replacements':[{'id':0,'text':'fixed A'}],'needs_input':''})
 else:
-    body = '## '+tag+'\\r\\n\\r\\n'+('finished ' if phase=='edit' else 'initial ')+tag+'\\r\\n'
+    body = '## '+tag+'\\r\\n\\r\\n'+'initial '+tag+'\\r\\n'
 print(json.dumps({'status':'SUCCESS','response':body,'conversation_id':str(os.getpid())}))
 """
 
@@ -53,7 +53,10 @@ class ChapterTests(unittest.TestCase):
         self.fake = self.root / "fake-writer"
         self.fake.write_text(FAKE, encoding="utf-8")
         self.fake.chmod(0o700)
-        self.env = dict(os.environ, XDG_STATE_HOME=str(self.root / "state"), EVENTS=str(self.events))
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "python3").symlink_to(sys.executable)
+        self.env = dict(os.environ, PATH=str(bin_dir), XDG_STATE_HOME=str(self.root / "state"), EVENTS=str(self.events))
 
     def invoke(self, *, plan=True, extra=(), environment=None, operation="chapters"):
         args = [sys.executable, str(SCRIPT), operation, "--writer", str(self.fake)]
@@ -69,38 +72,36 @@ class ChapterTests(unittest.TestCase):
     def calls(self):
         return [json.loads(p.read_text()) for p in self.events.glob("*.json")]
 
-    def test_parallel_writers_and_editors_fall_back_on_quota(self):
-        code, result = self.invoke(environment={'QUOTA_PRIMARY':'1'})
-        self.assertEqual(code, 0)
-        self.assertEqual(result['models_used'], ['gemini-3.8-flash-high'])
-        self.assertEqual(len(self.calls()), 8)
-        metadata = json.loads((Path(result['run_dir'])/'run.json').read_text())
-        for chapter in metadata['chapter_results']:
-            for phase in ('write', 'edit'):
-                self.assertEqual(chapter[phase]['model_used'], 'gemini-3.8-flash-high')
-                self.assertEqual(chapter[phase]['fallback_reason'], 'hydrogen_quota_exhausted')
-        self.assertIn('finished A', self.output.read_text())
-        self.assertIn('finished B', self.output.read_text())
+    def test_chapter_quota_fails_without_retry_or_replacing_output(self):
+        self.output.write_text("EXISTING")
+        code, result = self.invoke(environment={"QUOTA_ERROR": "1"})
+        self.assertEqual((code, result["status"]), (1, "failed"))
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIn("Quota exhausted", result["error"])
+        self.assertEqual(self.output.read_text(), "EXISTING")
+        run = Path(result["run_dir"])
+        for phase_run in run.glob("chapter-*/write/run.json"):
+            self.assertEqual(len(json.loads(phase_run.read_text())["attempts"]), 1)
+            self.assertTrue(phase_run.with_name("response.json").exists())
 
-    def test_fresh_writer_and_editor_per_chapter_preserve_order_and_isolate_material(self):
+    def test_single_writer_per_chapter_preserve_order_and_isolate_material(self):
         code, result = self.invoke()
         self.assertEqual((code, result["status"], result["chapters"], result["review_mode"]),
                          (0, "needs_review", 2, "continue"))
         final = self.output.read_bytes()
-        self.assertLess(final.index(b"finished B"), final.index(b"finished A"))
-        self.assertNotIn(b"initial", final)
+        self.assertLess(final.index(b"initial B"), final.index(b"initial A"))
+        self.assertFalse(list(Path(result["run_dir"]).glob("chapter-*/edit")))
         calls = self.calls()
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 2)
         self.assertEqual(sorted((x["tag"], x["phase"]) for x in calls),
-                         [("A", "edit"), ("A", "write"), ("B", "edit"), ("B", "write")])
+                         [("A", "write"), ("B", "write")])
         for call in calls:
             argv = call["argv"]
             self.assertIn("--new-project", argv)
             self.assertIn("PREFACE_SHARED", argv[-1])
             self.assertIn("READER_SHARED", argv[-1])
             self.assertNotIn("B_ONLY" if call["tag"] == "A" else "A_ONLY", argv[-1])
-            if call["phase"] == "edit":
-                self.assertIn("initial " + call["tag"], argv[-1])
+            self.assertEqual(argv[argv.index("--effort") + 1], "low")
         run = Path(result["run_dir"])
         self.assertEqual((run / "packet.md").read_bytes(), self.packet.read_bytes())
         self.assertEqual((run / "draft.md").read_bytes(), final)
@@ -133,10 +134,10 @@ class ChapterTests(unittest.TestCase):
         code, result = self.invoke(environment={"FAIL_TAG": "B"})
         self.assertEqual((code, result["status"]), (1, "failed"))
         self.assertEqual(self.output.read_text(), "EXISTING")
-        self.assertIn("edit failed", result["error"])
+        self.assertIn("write failed", result["error"])
         self.assertIn("exited with 9", result["error"])
         run = Path(result["run_dir"])
-        self.assertTrue((run / "chapter-02/edit/draft.md").exists())
+        self.assertTrue((run / "chapter-02/write/draft.md").exists())
         self.assertFalse((run / "draft.md").exists())
 
     def test_user_edit_during_generation_is_preserved(self):
@@ -145,16 +146,16 @@ class ChapterTests(unittest.TestCase):
         self.assertEqual((code, result["status"]), (1, "failed"))
         self.assertEqual(self.output.read_text(), "USER EDIT")
         self.assertIn("Output changed", result["error"])
-        self.assertEqual(len(list(Path(result["run_dir"]).glob("chapter-*/edit/draft.md"))), 2)
+        self.assertEqual(len(list(Path(result["run_dir"]).glob("chapter-*/write/draft.md"))), 2)
 
     def test_one_chapter_without_plan_accepts_an_unstructured_short_packet(self):
         self.packet.write_text("A short PR description with fixed facts.")
         code, result = self.invoke(plan=False)
         self.assertEqual((code, result["status"], result["chapters"]), (0, "needs_review", 1))
-        self.assertEqual(len(self.calls()), 2)
-        self.assertIn(b"finished single", self.output.read_bytes())
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn(b"initial single", self.output.read_bytes())
 
-    def test_output_language_reaches_every_writer_editor_and_later_repair(self):
+    def test_output_language_reaches_every_writer_and_later_repair(self):
         _, base = self.invoke(extra=["--language", "en"])
         for call in self.calls():
             prompt = call["argv"][-1]
@@ -163,13 +164,65 @@ class ChapterTests(unittest.TestCase):
         run = Path(base["run_dir"])
         self.assertEqual(json.loads((run / "run.json").read_text())["language"], "en")
         findings = self.root / "findings.json"
-        findings.write_text(json.dumps([{"before": "finished A", "evidence": "Original condition",
+        findings.write_text(json.dumps([{"before": "initial A", "evidence": "Original condition",
                                         "issue": "Condition changed"}]))
         code, result = self.invoke(operation="repair", extra=["--run", base["run_dir"], "--findings", str(findings)])
         self.assertEqual((code, result["status"]), (0, "needs_review"))
         prompt = next(x for x in self.calls() if x["phase"] == "repair")["argv"][-1]
         self.assertIn("文書の出力言語: en", prompt)
         self.assertEqual(json.loads((Path(result["run_dir"]) / "run.json").read_text())["language"], "en")
+
+    def test_short_instructions_and_explicit_profile_reach_writing_and_repair(self):
+        profile = self.root / "profile.md"
+        profile.write_text("REQUEST_SPECIFIC_STYLE")
+        _, base = self.invoke(extra=["--language", "ja", "--profile", str(profile)])
+        findings = self.root / "findings.json"
+        findings.write_text(json.dumps([{"before": "initial A", "evidence": "Original condition",
+                                        "issue": "Condition changed"}]))
+        code, _ = self.invoke(operation="repair", extra=["--run", base["run_dir"],
+            "--findings", str(findings), "--profile", str(profile)])
+        self.assertEqual(code, 0)
+        for call in self.calls():
+            prompt = call["argv"][-1]
+            self.assertIn("事実・提案・推測・未確認事項を区別", prompt)
+            self.assertIn("REQUEST_SPECIFIC_STYLE", prompt)
+            self.assertNotIn("japanese-explanation", prompt)
+
+    def test_chapter_model_override_infers_effort_and_records_it(self):
+        code, result = self.invoke(plan=False, extra=["--model", "gemini-4-hydrogen-medium"])
+        self.assertEqual(code, 0)
+        self.assertEqual(result["models_used"], ["gemini-4-hydrogen-medium"])
+        call, = self.calls()
+        self.assertEqual(call["argv"][call["argv"].index("--effort") + 1], "medium")
+        run = Path(result["run_dir"])
+        for path in (run / "run.json", run / "chapter-01/write/run.json"):
+            self.assertEqual(json.loads(path.read_text())["effort"], "medium")
+
+    def test_repair_inherits_model_from_assembled_chapters_run(self):
+        model = "gemini-4-hydrogen-medium"
+        code, base = self.invoke(extra=["--model", model])
+        self.assertEqual(code, 0)
+        before = self.output.read_bytes()
+        findings = self.root / "findings.json"
+        findings.write_text(json.dumps([{"before": "initial A", "evidence": "Original condition",
+                                        "issue": "Condition changed"}]))
+        code, result = self.invoke(operation="repair", extra=["--run", base["run_dir"], "--findings", str(findings)])
+        self.assertEqual((code, result["status"], result["model_used"]), (0, "needs_review", model))
+        call, = [c for c in self.calls() if c["phase"] == "repair"]
+        argv = call["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], model)
+        self.assertEqual(argv[argv.index("--effort") + 1], "medium")
+        metadata = json.loads((Path(result["run_dir"]) / "run.json").read_text())
+        self.assertEqual((metadata["model_requested"], metadata["effort"]), (model, "medium"))
+        self.assertEqual(self.output.read_bytes(), before.replace(b"initial A", b"fixed A"))
+
+    def test_effort_mismatch_fails_before_chapter_calls(self):
+        self.output.write_text("EXISTING")
+        code, result = self.invoke(extra=["--effort", "high"])
+        self.assertEqual((code, result["status"]), (1, "failed"))
+        self.assertIn("does not match", result["error"])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.output.read_text(), "EXISTING")
 
     def test_invalid_language_does_not_invoke_models_or_replace_output(self):
         self.output.write_text("EXISTING")
@@ -184,11 +237,11 @@ class ChapterTests(unittest.TestCase):
         _, base = self.invoke()
         before = self.output.read_bytes()
         findings = self.root / "findings.json"
-        findings.write_text(json.dumps([{"before": "finished A", "evidence": "Original condition",
+        findings.write_text(json.dumps([{"before": "initial A", "evidence": "Original condition",
                                         "issue": "Condition changed"}]))
         code, result = self.invoke(operation="repair", extra=["--run", base["run_dir"], "--findings", str(findings)])
         self.assertEqual((code, result["status"], result["review_mode"]), (0, "needs_review", "continue"))
-        self.assertEqual(self.output.read_bytes(), before.replace(b"finished A", b"fixed A"))
+        self.assertEqual(self.output.read_bytes(), before.replace(b"initial A", b"fixed A"))
         prompt = next(x for x in self.calls() if x["phase"] == "repair")["argv"][-1]
         self.assertIn(self.packet.read_text(), prompt)
         self.assertTrue(Path(result["changes"]).is_file())

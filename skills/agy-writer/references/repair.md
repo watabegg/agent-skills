@@ -2,9 +2,9 @@
 
 Write a JSON array in `findings.json`. Each entry contains:
 
-- `before`: an exact, unique passage from the saved draft; include enough context to disambiguate it.
-- `evidence`: the relevant material, quoted or precisely referenced.
-- `issue`: what was added, omitted, or changed in meaning, including conditions to retain. Do not prescribe replacement wording.
+- `before`: an exact, unique passage from the saved draft, with enough context to disambiguate it.
+- `evidence`: relevant material, quoted or precisely referenced. Verify concrete additions absent from the packet against the original source first.
+- `issue`: the added, omitted or changed meaning and conditions to retain. Do not prescribe replacement wording.
 
 ```json
 [
@@ -20,8 +20,14 @@ Write a JSON array in `findings.json`. Each entry contains:
 agent-write-ja repair --run <run_dir-from-the-last-result> --findings findings.json
 ```
 
-The command reads the saved material and draft, asks Gemini for replacements, and updates the output only at the specified non-overlapping passages. Unrelated bytes stay unchanged. Use the returned `run_dir` for a subsequent repair. If the document changed externally, create a new draft from that document and the original material instead of repairing an obsolete version.
+The command reads the saved material and draft, asks Gemini once for replacements, and updates only the specified non-overlapping passages. Unrelated bytes stay unchanged. The original output language is inherited unless `--language` overrides it; `--profile` can add request-specific style instructions. Use the returned `run_dir` for later repairs. If the document changed externally, create a new draft using that document and the original material instead of repairing an obsolete version.
 
-Use the top-level run returned by `chapters`, not a chapter's writer/editor subdirectory: the top-level run contains the entire original material and assembled manuscript. Continue the same Codex review conversation after each repair, using `changes` and the related context. If the reviewer was delegated, retain and resume that session rather than launching another one. If that context is lost, recover the original material and prior review before checking; a patch alone does not establish what the document was required to say.
+When `--model` is omitted, repair inherits the parent `run.json`'s `model_requested`, never `model_used` (which may record an old Flash fallback). Effort is resolved from that model's `-low`, `-medium`, `-high` or `-xhigh` suffix, ignoring the parent's saved effort. Explicit `--model` overrides inheritance; explicit `--effort` must match the selected model's suffix. A missing/invalid `model_requested`, an unsupported suffix, or a known retired Flash-family model stops repair before generation with exit 1 / `failed`, asking for an explicit supported `--model`. The error is saved in the new run's `run.json` and compact result; existing output is preserved. There is no silent model substitution. For example:
 
-Exit 0 / `needs_review`: read `changes` and check the replacements in context. Exit 2 / `needs_input`: Gemini needs missing material; investigate before asking the user. Exit 1 / `failed`: inspect the named run's logs. Only a Hydrogen or Argon quota error triggers one automatic Flash High attempt (`--no-fallback` disables it); no other automatic retry or publication occurs. These statuses do not certify semantic correctness.
+```sh
+agent-write-ja repair --run <run_dir> --findings findings.json --model gemini-4-hydrogen-low
+```
+
+For `chapters`, use the top-level run containing the full packet and assembly, not a chapter's write subdirectory. Continue the same caller review conversation after each repair, checking `changes` in context. Reuse a delegated reviewer's session. If context is lost, recover the material and prior review before checking.
+
+Exit 0 / `needs_review`: check the replacements in context. Exit 2 / `needs_input`: investigate the missing material. Exit 1 / `failed`: inspect the saved response and logs. Quota errors fail without automatic retry; existing output and evidence remain. These statuses do not certify semantic correctness.

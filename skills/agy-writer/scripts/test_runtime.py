@@ -67,19 +67,67 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertFalse(self.workspace.exists())
 
-    def test_launcher_uses_workspace_and_forwards_literal_args_and_exit(self):
-        self.workspace.mkdir()
-        self.bin.mkdir()
+    def launch_fake(self, extra):
+        self.workspace.mkdir(exist_ok=True)
+        self.bin.mkdir(exist_ok=True)
         fake = self.bin / "agy"
         fake.write_text('#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({"cwd":os.getcwd(),"argv":sys.argv[1:]}))\nsys.exit(23)\n')
         fake.chmod(0o700)
-        environment = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"], AGY_WRITER_DIR=str(self.workspace))
-        extra = ["--model", "requested-model", "--effort", "low", "-p", 'literal `x` $(y) "z"']
-        result = subprocess.run([str(SKILL / "scripts/agy-writer"), *extra], env=environment, capture_output=True, text=True)
+        python = self.bin / "python3"
+        if not python.exists():
+            python.symlink_to(sys.executable)
+        environment = dict(os.environ, PATH=str(self.bin), AGY_WRITER_DIR=str(self.workspace))
+        launcher = self.bin / "agy-writer"
+        if not launcher.exists():
+            launcher.symlink_to(SKILL / "scripts/agy-writer")
+        return subprocess.run([str(launcher), *extra], env=environment, capture_output=True, text=True)
+
+    def test_launcher_uses_workspace_defaults_and_literal_args_and_exit(self):
+        extra = ["--new-project", "-p", 'literal `x` $(y) "z"']
+        result = self.launch_fake(extra)
         self.assertEqual(result.returncode, 23)
         output = json.loads(result.stdout)
         self.assertEqual(output["cwd"], str(self.workspace))
-        self.assertEqual(output["argv"], ["--mode", "accept-edits", "--model", "gemini-4-hydrogen-high", "--effort", "high", *extra])
+        self.assertEqual(output["argv"], ["--mode", "accept-edits", "--model", "gemini-4-hydrogen-low", "--effort", "low", *extra])
+
+    def test_launcher_infers_effort_for_model_override_and_accepts_matching_effort(self):
+        for suffix in ("low", "medium", "high", "xhigh"):
+            for explicit in ([], ["--effort", suffix]):
+                with self.subTest(suffix=suffix, explicit=explicit):
+                    result = self.launch_fake(["--model=gemini-4-hydrogen-" + suffix, *explicit, "-p", "Text"])
+                    self.assertEqual(result.returncode, 23)
+                    self.assertEqual(json.loads(result.stdout)["argv"], ["--mode", "accept-edits", "--model",
+                        "gemini-4-hydrogen-" + suffix, "--effort", suffix, "-p", "Text"])
+
+    def test_launcher_rejects_effort_mismatch_and_missing_suffix_without_calling_agy(self):
+        for extra in (["--effort", "high"], ["--model", "requested-model"],
+                      ["--model", "gemini-4-hydrogen-xhigh", "--effort", "high"],
+                      ["--effort", "xhigh"]):
+            with self.subTest(extra=extra):
+                result = self.launch_fake(extra)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("effort", result.stderr)
+
+    def test_launcher_preserves_option_like_prompts_and_options_after_print(self):
+        for marker in ("-p", "--print"):
+            for prompt in ("--model=gemini-4-hydrogen-high", "--effort=xhigh"):
+                with self.subTest(marker=marker, prompt=prompt):
+                    tail = [marker, prompt, "--model", "gemini-4-neon-high", "--effort", "high"]
+                    result = self.launch_fake(["--new-project", "--model", "gemini-4-hydrogen-xhigh", *tail])
+                    self.assertEqual(result.returncode, 23)
+                    self.assertEqual(json.loads(result.stdout)["argv"], ["--mode", "accept-edits", "--model",
+                        "gemini-4-hydrogen-xhigh", "--effort", "xhigh", "--new-project", *tail])
+
+    def test_launcher_preserves_attached_prompts_and_separator(self):
+        for tail in (["--print=--model=gemini-4-hydrogen-high", "--effort=high"],
+                     ["-p--effort=xhigh", "--model=gemini-4-neon-high"],
+                     ["--", "--model=gemini-4-neon-high", "--effort=high"]):
+            with self.subTest(tail=tail):
+                result = self.launch_fake(tail)
+                self.assertEqual(result.returncode, 23)
+                self.assertEqual(json.loads(result.stdout)["argv"], ["--mode", "accept-edits", "--model",
+                    "gemini-4-hydrogen-low", "--effort", "low", *tail])
 
     def test_sync_command_installs_codex_claude_and_runtime_together(self):
         codex, claude = self.root / "codex", self.root / "claude"
@@ -91,6 +139,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(codex.exists())
         subprocess.run(command + ["--apply"], capture_output=True, text=True, check=True)
         self.assertEqual((claude / "skills/agy-writer").resolve(), codex / "skills/agy-writer")
+        self.assertFalse((codex / "skills/japanese-explanation").exists())
         self.assertEqual((self.bin / "agy-writer").resolve(), codex / "skills/agy-writer/scripts/agy-writer")
         again = json.loads(subprocess.check_output(command + ["--apply"], text=True))
         self.assertEqual(again["writer_runtime"]["changed"], [])
