@@ -22,7 +22,7 @@ Use related issues and earlier decisions to establish the problem and intended b
 
 ## Write the title and description
 
-For Japanese PR prose, use `agy-writer`: supply confirmed facts, let Gemini draft and edit, then compare the complete result with the diff, decisions, and actual verification evidence. Resolve these companion skills through the available skill catalog; do not hard-code installation paths. If a required companion is missing, continue independent preparation and report the missing dependency.
+For substantial Japanese PR prose that needs background or tradeoff explanation, use `agy-writer`: supply confirmed facts, let Gemini draft and edit, then compare the complete result with the diff, decisions, and actual verification evidence. For small, self-evident fixes or routine changes that fit in a few lines, skip `agy-writer` and write concisely yourself following `japanese-explanation` so a small change does not inflate into a verbose PR description. Resolve these companion skills through the available skill catalog; do not hard-code installation paths. If a required companion is missing, continue independent preparation and report the missing dependency.
 
 Follow the repository's PR template. Without one, organize the description around the following content, using headings only when they help:
 
