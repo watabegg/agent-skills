@@ -1,0 +1,4 @@
+interface:
+  display_name: "HTMLレポート配信補助"
+  short_description: "ローカルHTMLレポートの正規フルパスと既存Tailscale Serve閲覧URLを安全に案内"
+  default_prompt: "$html-report-delivery を使い、作成したローカルHTMLレポートの正確なフルパスと現在のTailscale Serve設定から導出した閲覧URLを案内してください。"

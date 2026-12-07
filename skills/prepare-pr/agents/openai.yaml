@@ -1,3 +1,4 @@
 interface:
   display_name: "Prepare PR"
   short_description: "Prepare reviewer-friendly pull requests from actual changes"
+  default_prompt: "Use $prepare-pr to inspect the actual branch diff, verify proportionate checks, and prepare a concise, reviewer-friendly PR title and description."

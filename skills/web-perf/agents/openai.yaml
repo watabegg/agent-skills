@@ -1,0 +1,4 @@
+interface:
+  display_name: "Web Performance Audit"
+  short_description: "Core Web Vitals、ネットワーク依存、バンドル構成を計測・診断する"
+  default_prompt: "Use $web-perf to measure loading/interaction performance, inspect network and trace evidence, and propose prioritized fixes."

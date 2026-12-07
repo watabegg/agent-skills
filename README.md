@@ -1,19 +1,18 @@
 # agent-skills
 
-個人用の Codex Skill をまとめるリポジトリです。
-このリポジトリ内の `skills/<skill-name>/SKILL.md` を起点に、各 Skill の手順、スクリプト、テンプレートを利用します。
+個人用の Codex / Claude / agy Skill を管理するリポジトリです。
+各 Skill は `skills/<skill-name>/SKILL.md` を起点に、手順、スクリプト、参照資料をまとめています。
 
 [実装委譲の公開評価アーカイブ](evals/implementation-delegation/README.md)
 
 ## 取り込み方針
 
-この repo は public 前提です。既存のインストール済み skill のうち、次の条件に合うものだけを入れています。
+このリポジトリは公開前提です。次の条件を満たす Skill だけを管理します。
 
-- Git 管理元が見つからないもの
-- 既存の Git 管理元と実質的な差分があるもの
-- 公開しても秘密値、社内運用情報、本番環境情報を含まないもの
+- Git 管理元が見つからないもの、または配布元と実質的な差分があるもの
+- 秘密値、Cookie、認証トークン、社内運用情報、本番環境情報を含まないもの
 
-`~/.codex/skills/.system` と plugin cache 配下の skill は配布元管理のため対象外です。会社やプロダクト固有の本番運用 skill は、既存の private repo 側で管理します。
+`~/.codex/skills/.system` やプラグインキャッシュ配下の Skill は配布元管理のため対象外です。組織固有の運用 Skill は別の非公開リポジトリで管理します。
 
 ## ディレクトリ構成
 
@@ -21,223 +20,123 @@
 .
 ├── AGENTS.md
 ├── README.md
-└── skills/
-    ├── create-implementation-plan/
-    ├── html-report-delivery/
-    ├── agy-writer/
-    ├── japanese-explanation/
-    ├── semantic-commit-ja/
-    ├── pencil-pencli/
-    ├── ealps-moodle-operator/
-    ├── sync-teams-attendance/
-    ├── prepare-invoice-email/
-    ├── prepare-pr/
-    ├── herdr-dev-loop/
-    └── shinshu-portal-auth/
-        └── env.example
+├── evals/
+│   └── implementation-delegation/
+├── scripts/
+│   ├── agent-go-build
+│   ├── rtk_codex_hook.py
+│   └── sync_installed_skills.py
+├── skills/
+│   ├── agy-writer/
+│   ├── bass-tab-from-photos/
+│   ├── create-implementation-plan/
+│   ├── ealps-moodle-operator/
+│   ├── herdr-dev-loop/
+│   ├── html-report-delivery/
+│   ├── japanese-explanation/
+│   ├── prepare-invoice-email/
+│   ├── prepare-pr/
+│   ├── semantic-commit-ja/
+│   ├── shinshu-portal-auth/
+│   │   └── env.example
+│   ├── sync-teams-attendance/
+│   ├── tex-course-report/
+│   └── web-perf/
+└── tests/
+    └── test_skill_runtime.py
 ```
 
-## Codex への依頼でグローバルインストールする
+## ローカル環境への同期
 
-インストール先は通常 `~/.codex/skills` です。
-`CODEX_HOME` が設定されている場合は `$CODEX_HOME/skills` を優先します。
+インストール先の同期は `scripts/sync_installed_skills.py` で行います。既定では同期計画を表示するだけ（dry-run）で、`--apply` を付けたときだけ実配置と検証を実行します。
 
-### 依頼例 1. 全 Skill をインストール
+```bash
+# 同期計画の確認（dry-run）
+python3 scripts/sync_installed_skills.py
 
-```text
-このリポジトリの skills をグローバル環境に全部インストールして。
-CODEX_HOME があればそちらを優先して、なければ ~/.codex を使って。
-最後にインストールされた SKILL.md の一覧を表示して。
+# 全対象 Skill を配置し、Claude 側を symlink に揃える
+python3 scripts/sync_installed_skills.py --apply
+
+# 特定の Skill だけを同期する
+python3 scripts/sync_installed_skills.py --only agy-writer japanese-explanation --apply
+
+# agy-writer の起動スクリプト・workspace も併せて同期する
+python3 scripts/sync_installed_skills.py --only agy-writer --writer-runtime --apply
+
+# RTK hook や agent-go-build などのホストツールも同期する
+python3 scripts/sync_installed_skills.py --host-tools --apply
+
+# 既存配置の上書き保護を解除して強制反映する
+python3 scripts/sync_installed_skills.py --apply --force
 ```
 
-### 依頼例 2. 特定 Skill だけインストール
-
-```text
-skills/semantic-commit-ja だけをグローバル環境にインストールして。
-既存の同名 Skill があれば上書きして、完了後に確認結果を教えて。
-```
-
-### 依頼例 3. インストール状態だけ確認
-
-```text
-グローバル Skill ディレクトリの SKILL.md 一覧を確認して、
-このリポジトリの Skill が反映されているかチェックして。
-```
-
-### 依頼例 4. 反映されないとき
-
-```text
-Skill を入れ替えたので、再読み込みが必要か確認して。
-必要なら Codex 再起動の手順も案内して。
-```
+- 通常の Skill は `~/.codex/skills`（`--codex-home` 指定時はその配下の `skills`）へ配置し、`~/.claude/skills` から正規化済みの実体パスへ symlink を張ります。
+- `semantic-commit-ja` は共有ディレクトリ（`~/.agents/skills`）へ配置し、`html-report-delivery` は agy 向けディレクトリへも同期します。配置先は `--codex-home`、`--shared-skills`、`--claude-home` で変更できます。
+- `herdr-dev-loop` はリリースとインストールを個別管理しているため、このスクリプトの対象には含まれません。
 
 ## 各 Skill の説明
 
-### `html-report-delivery`
-
-HTMLレポート完成後に、正本のローカルフルパスと既存Tailscale Serveの閲覧URLを返します。保存先未指定時は `~/reports` を使い、リポジトリや他スキルの保存先・検証・回答順序を優先します。必要に応じて画像込みの専用バンドルを複製し、短い閲覧用パスを作れます。
-
-`python3 scripts/sync_installed_skills.py --only html-report-delivery --apply` でCodex・Claude・agyへ配置します。常用する場合は各エージェントのグローバルルールにも、HTMLレポート完成時にこのスキルを併用する指示を追加します。
-
-### `japanese-explanation`
-
-技術的な相談や調査結果を、何が動き、何と何を比べ、その結果どうなるかが伝わる日本語で説明します。Claude・Codexが直接書く返答と、Geminiへ任せる文書で同じ文体の見本を使います。
-
-`agy-writer` には自動挿入されません。文書への適用が必要な場合は `--profile <file>` で追加します。短い返答のためにGeminiを追加で呼ぶ必要はありません。
-
 ### `agy-writer`
+まとまった人間向け最終文書（設計書、調査レポート、授業レポート、非自明な PR 本文、計画書の主要説明）を、確認済みの事実をまとめた `packet.md` から Gemini に一段階で書かせます。多言語出力に対応し、依頼元が原文と意味を双方向照合して不一致箇所だけを修正させます。数行の軽微な PR 本文や短い報告・会話は呼び出し元が直接書きます。起動スクリプト（`agent-write-ja`）や workspace 用の `GEMINI.md` も同梱しており、詳細は [setup.md](skills/agy-writer/references/setup.md) にまとめています。
 
-ユーザーが読む日本語の設計書・PR 本文を、確認済みの材料から Gemini に書かせます。依頼元は意味を照合し、問題箇所だけを Gemini に返します。一般的な言葉遣いや訳し方を元の原稿へ戻しません。
+### `bass-tab-from-photos`
+バンドスコアの写真やスキャン画像から、五線譜・TAB 譜の照合とコード文脈の確認を経て、反復記号を展開した MuseScore 用ベース TAB（`.mscz`）と PDF を作成します。補助スクリプト `scripts/score.py` で MusicXML 生成、音高検証、レイアウト調整を行います。
 
-`skills/agy-writer/scripts/write_ja.py` は `agy-writer` CLI を呼び、結果の保存と指摘箇所の差し替えを行います。このマシンでは `agent-write-ja` で実行できます。材料や生成稿は公開リポジトリの外へ置きます。
-
-起動スクリプト、Gemini 向けの指示、writer 用 hook も同じ skill 内で管理します。[配置と同期の手順](skills/agy-writer/references/setup.md)を参照してください。
-
-### `semantic-commit-ja`
-
-- 目的:
-  - 実際の Git 差分を確認して、日本語の件名・本文を持つ Conventional Commit を作成、レビュー、検証する。
-  - 明示的に別の言語や規約を指定されない限り、コミット関連の作業で既定の規約として使う。
-- 主な利用シーン:
-  - コミット、コミットメッセージ作成、amend、revert、コミット分割、コミット形式レビュー。
-  - `feat(scope): 日本語の件名` 形式で、変更理由が必要な場合は日本語本文を付ける。
-
-### `pencil-pencli`
-
-- 目的:
-  - Pencil の `.pen`、`.pencli`、`design.pen` を headless CLI で安全に扱う。
-  - 暗号化された Pencil ファイルを通常の filesystem read、grep、cat、Python で読まない運用を徹底する。
-- 主な利用シーン:
-  - Pencil canvas の確認、編集、validation、export。
-  - `pencil interactive` を使った design file の headless 操作。
-
-### `shinshu-portal-auth`
-
-- 目的:
-  - 信州大学 ACSU 認証が必要な eALPS、時間割ポータル、キャンパス情報システム、SharePoint ACSU サイトを、秘匿値を出力せずにブラウザ自動化で開く。
-  - Tampermonkey に依存せず、ACSU ID/password、WisePoint 画像パスワード、Shibboleth 同意、SharePoint の Microsoft サインインから ACSU へのフェデレーションを扱う。
-  - DOM 構造、リンク、ボタン、入力、テーブル、スクリーンショットを調査用に要約する。
-- 主な利用シーン:
-  - `*.ealps.shinshu-u.ac.jp`、`gakumu-web02.shinshu-u.ac.jp/campus`、`shinshuuniversity.sharepoint.com` のページを開いて、課題、時間割、学務情報、ACSU SharePoint リンクを確認する。
-  - `ACSU_LOGIN_ID`、`ACSU_LOGIN_PASSWORD`、`ACSU_LOGIN_MULTIFACTOR` を `~/.config/shinshu-portal-auth/env` などから読み、値をログや commit に残さず調査する。
-- 秘匿値の置き場所:
-  - `skills/shinshu-portal-auth/env.example` を `~/.config/shinshu-portal-auth/env` にコピーして実値を入れる。
-  - `chmod 600 ~/.config/shinshu-portal-auth/env` を設定する。
-  - 別ファイルを使う場合だけ `SHINSHU_AUTH_ENV` または `--env-file` で指定する。
-  - この repo は public 前提なので、実値入りの `.env`、`env`、Cookie、Chrome profile は commit しない。
+### `create-implementation-plan`
+既存コードベースの読解と実行可能な事前調査を踏まえ、HTML 形式の実装計画書（`<topic>-plan.html`）と進捗台帳（`<topic>-todo.md`）を作成します。フロントエンド変更を含む場合は、ユーザー指定モデルで静的モック（`<topic>-assets/mock/`）を並行作成し、承認後に画面変更一覧の正本とします。
 
 ### `ealps-moodle-operator`
-
-- 目的:
-  - `shinshu-portal-auth` で eALPS にログインした後の Moodle 操作を扱う。
-  - コースセクション、課題、資料、小テストの確認、Moodle filemanager 経由のファイル提出、小テストの回答保存と最終送信、提出状態の検証を扱う。
-  - 提出や小テスト送信のような副作用のある操作は、ユーザーが明示した場合だけ実行する。
-- 主な利用シーン:
-  - eALPS の課題一覧を確認して、ローカルに問題文や提出用コードを整理する。
-  - 課題ファイルの提出、小テスト回答、提出後の `評定のために提出済み` や `ステータス 終了` の確認を行う。
-  - `/tmp` に保存した Moodle 操作 JSON から、提出状況を表形式で要約する。
-
-### `sync-teams-attendance`
-
-- 目的:
-  - Teamsの本人による開始・中断・再開・終了メッセージを、勤怠・月次集計・請求書を統合したGoogle Sheetsへ不足分だけ同期する。
-  - ヘッダーを意味から推定したうえで、`integrated-attendance-v1`の固定契約（1行目のA=`日付`、B=`出勤`、C=`退勤`、D=`労働時間`）に一致する場合だけ処理する。
-  - 既定をdry-runとし、明示的な`--apply`時だけ`勤怠明細`のA:Cへ追記して、CSV再取得で反映を検証する。
-- 個人設定:
-  - 実値は`~/.config/sync-teams-attendance/config.json`へ置き、ディレクトリを`700`、ファイルを`600`にする。
-  - `spreadsheet.url`は`勤怠明細`タブを指定し、`spreadsheet.layoutContract`は`integrated-attendance-v1`を使用する。
-  - Microsoftはパスワードを使わず、設定メールアドレスへ送られる確認コードだけで認証する。
-  - このpublic repoにはメールアドレス、tenant/chat ID、Spreadsheet URL、Cookie、MFAコードをcommitしない。
-- 主な利用シーン:
-  - ChromeのGoogleログインを使ってGmailのMicrosoft確認コードを取得し、Teams打刻履歴を同期する。
-  - `~中断します~終了します`やDOM上の取り消し線付き旧メッセージのような編集済み打刻を、元の時刻を保った最終メッセージとして解釈する。
-  - `設定`、`月次集計`、`請求書`、表示月ドロップダウン、PDF出力、`請求履歴`の所有境界を保ったまま勤怠を追記する。
-  - 意図的なフォーマット変更後にread-only検査し、契約と一致しなければ書き込み前に停止する。
-
-### `prepare-invoice-email`
-
-- 目的:
-  - 統合勤怠Google Sheetsの`請求書`タブで対象月を選び、A4縦1ページのPDFを出力・検証する。
-  - 過去の請求書メールから件名・本文・宛先を復元し、PDF付きGmail下書きを作成する。
-  - 主担当1名をTo、その他の過去To/CC宛先をCC、BCCなしへ正規化し、絶対に送信しない。
-- 主な利用シーン:
-  - `$sync-teams-attendance`完了後に請求書PDFとメール下書きまで一気通貫で準備する。
-  - 前月の請求書を再現しつつ、誤って全員Toになっていた宛先をTo 1名・CC複数名へ直す。
-  - PDFが`勤怠明細`ではなく正しい請求書タブか、対象月・A4・1ページ・表示崩れを確認する。
-- 個人設定:
-  - `~/.config/sync-teams-attendance/config.json`のChrome、Googleアカウント、Spreadsheet設定を共用する。
-  - PDF、宛先、メール本文、口座情報、Cookieなどはpublic repoへcommitしない。
+`shinshu-portal-auth` で eALPS にログインした後の Moodle 操作を扱います。課題・資料・小テストの確認、ファイル提出、回答の保存・送信、提出状態の検証に対応し、提出や送信などの副作用を伴う操作は明示的な指示があるときだけ実行します。保存証跡は `--verify` で検証できます。
 
 ### `herdr-dev-loop`
+Herdr 上で Manager / Worker / Gap Auditor / Reviewer / Advisor の Codex・Claude エージェントを、git worktree、統合ブランチ、`.ai/herdr-dev-loop/loops/<namespace>` で協調させます。0.5.3 では Worker および各種レビューを native 既定とし、`scripts/hloop` で初期化、タスク投入、merge、検証、`pump`、`triage` を運用します。インストールは別管理です。
 
-- 目的:
-  - Herdr 上で Manager / Worker / Gap Auditor / Reviewer / Advisor の Codex・Claude agent を、git worktree、integration branch、`.ai/herdr-dev-loop/loops/<namespace>` artifact によって安全に協調させる。
-  - 0.5.3のWorker、ordinary review、pre-final、manual-finalはnativeを既定にし、manual-finalもnativeを受け付けます。外部レビューは明示的に選択した場合のみの任意機能であり、暗黙のnative fallbackは行いません。
-  - Gap Auditor には元 repo の plan/spec と統合ブランチ実装の相違確認を担当させ、仕様判断が必要な場合は `DECISIONS.md` と `USER_ACTION_REQUIRED.md` に分離して止める。
-  - `scripts/hloop` で init、task 作成、Worker/Gap Auditor/Reviewer 起動、harvest、merge、validation、pump、triage、report を実行する。
-  - namespaced `PROFILE.md` で branch strategy、roleごとのprovider/model/effort、Worker protocol、Review lanes、QA profileを調整する。
-  - Worker / Gap Auditor / Reviewer は対話式agent TUIを既定にし、Gap AuditorとReviewerはdetached worktreeで最終Markdown artifactだけを書き込む。
-  - 既定では最大3 Workerを並列に走らせ、Reviewは検証済みmergeごと、Gap Auditorは低頻度に走らせる。
-  - `pump` で安全な tick を複数回drainし、Review/Gapの指摘は `triage` でfix-task draftにしてからManager承認後にqueued task化する。
-  - 元 plan/spec だけでは判断できない仕様判断はnamespaced `DECISIONS.md`に記録し、ユーザー判断が必要なものは`USER_ACTION_REQUIRED.md`に分離する。
-  - state migration、attempt単位の再実行、merge transaction復旧、明示的な`finish` gateにより、中断・再開時の誤完了や変更消失を防ぐ。
-- 主な利用シーン:
-  - `/goal` や大きめの実装依頼を、複数のCodex・Claude agentに分割して進めたいとき。
-  - Worker の書き込み範囲、Gap Auditor の plan/spec coverage gate、Reviewer の review artifact 境界、merge gate、validation gate をファイルベースで固定したいとき。
-  - Herdr pane idやagent CLIの挙動を`hloop doctor`で確認しながら、bounded tickで運用したいとき。
-- 注意:
-  - 実プロジェクトで生成される`.ai/herdr-dev-loop`、pane transcript、秘密値、社内URL、本番運用情報はこのpublic repoにcommitしない。
+### `html-report-delivery`
+ローカルの HTML レポート・実装計画・レビュー/QA レポートを作成・更新した際に、正本のローカル絶対パスと既存 Tailscale Serve 設定から導出した閲覧 URL を案内します。保存先未指定時は `~/reports` を使い、必要に応じて画像込みの閲覧バンドルを作成できます。
+
+### `japanese-explanation`
+技術的な相談への返答、調査結果の説明、文書更新、軽微な PR 本文を、対象・動作・比較・因果関係が具体的に伝わる日本語で書くための文体指針です。作業手順の弁明や体言止めの圧縮を避け、直接書く短い返答や PR 本文、文書執筆で共通の基準として使います。
+
+### `prepare-invoice-email`
+統合勤怠 Google Sheets の `請求書` タブで対象月を選び、A4 縦 1 ページの PDF を出力・視覚確認（`invoice_workflow.mjs --prepare` の確認後に `--draft --visual-checked`）したうえで、過去メールから件名・本文・宛先を復元して Gmail 下書きを作成します。主担当 1 名を To、その他を CC（BCC なし）に正規化し、自動送信は行いません。設定は `~/.config/sync-teams-attendance/config.json` を共用します。
+
+### `prepare-pr`
+実際のブランチ差分、コミット履歴、関連 Issue をもとに、スコープ整理、最小限の検証、レビュワー向けの PR タイトルと本文を準備します。背景やトレードオフの説明が必要な変更では `agy-writer` で執筆・照合し、数行で意図が自明な小規模修正は `japanese-explanation` に沿って直接簡潔に書きます。
+
+### `semantic-commit-ja`
+実際の Git 差分を確認し、日本語の件名・本文を持つ Conventional Commit（`feat(scope): ...` など）を作成・レビュー・分割します。別の言語や規約が指定されない限り、コミット関連作業の既定として使います。
+
+### `shinshu-portal-auth`
+信州大学 ACSU 認証が必要な eALPS、時間割ポータル、キャンパス情報システム、SharePoint を、秘匿値をログに出さずにブラウザ自動化で開きます。`skills/shinshu-portal-auth/env.example` を `~/.config/shinshu-portal-auth/env`（権限 `600`）へコピーして認証情報を設定します。
+
+### `sync-teams-attendance`
+Teams の本人による打刻メッセージや非定型メモを文脈から解釈し、統合勤怠 Google Sheets（`integrated-attendance-v1` の `勤怠明細` A:C）へ不足分だけ同期します。既定は dry-run で、`--apply --json` による単一パス実行と再取得検証に対応します。文脈判断が必要な箇所は `needs_review` を読んで `--decisions` で自律継続します。設定は `~/.config/sync-teams-attendance/config.json`（権限 `600`）に置きます。
+
+### `tex-course-report`
+大学の数値計算・技術系演習レポートを、既存の LaTeX テンプレートと再現計算の根拠データから作成・改訂します。`references/writing-profile.md` の常体・数値厳密性ルールに沿って `agy-writer` で執筆し、ビルドと PDF 全ページの視覚確認まで行います。
+
+### `web-perf`
+Chrome DevTools MCP または ChatGPT App ブラウザを使い、Core Web Vitals、ネットワーク依存、トレース、バンドルやコードベースを計測・診断して、影響度に基づく改善案を提示します。
 
 ## Skill を追加する方法
 
-### 1. Skill ディレクトリを作る
+1. ディレクトリを作成する:
+   ```bash
+   mkdir -p skills/<new-skill>/{agents,scripts,references}
+   ```
+   最低限 `skills/<new-skill>/SKILL.md` を作成します。
+2. `SKILL.md` 先頭に frontmatter（`name`, `description`）を書き、利用目的と手順を記述する。
+3. 公開前に秘匿情報が含まれないことを確認し、frontmatter を検証する:
+   ```bash
+   python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/<new-skill>
+   ```
+4. `scripts/sync_installed_skills.py` の対象に追加したうえでローカル環境へ反映する:
+   ```bash
+   python3 scripts/sync_installed_skills.py --only <new-skill> --apply
+   ```
 
-```bash
-mkdir -p skills/<new-skill>/{agents,scripts,references}
-```
+## 補助スクリプト
 
-最低限 `skills/<new-skill>/SKILL.md` を作成してください。
-`agents/`、`scripts/`、`references/` は必要に応じて追加します。
-
-### 2. `SKILL.md` を作成する
-
-先頭に front matter を置き、利用目的を明確化します。
-
-```md
----
-name: <new-skill>
-description: <このSkillの目的と、どんな依頼で使うか>
----
-```
-
-### 3. 動作確認する
-
-```bash
-python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/<new-skill>
-```
-
-public repo に置く前に、秘密値、cookie、token、社内 URL、本番運用手順が混ざっていないか確認してください。
-
-### 4. グローバル環境へ反映する
-
-手動コピーではなく、Codex に次のように依頼して反映してください。
-
-```text
-追加した skills/<new-skill> をグローバル環境にインストールして。
-完了後に SKILL.md 一覧で反映確認して、必要なら再起動が必要か教えて。
-```
-
-## 個人 skill の同期
-
-このマシンで使う個人 skill の配置は次のコマンドで確認できます。`--apply` を付けると Codex の配置を更新し、Claude 側を symlink に揃えます。HLoop は対象に含めません。
-
-```sh
-python3 scripts/sync_installed_skills.py
-python3 scripts/sync_installed_skills.py --apply
-```
-
-`--codex-home`、`--shared-skills`、`--claude-home` で配置先を変更できます。通常の skill は Codex home、`semantic-commit-ja` は既存の共有 skill ディレクトリへ配置します。
-
-勤怠は `--json` を付けた一回の preview または apply、請求は `invoice_workflow.mjs --prepare` の PDF 確認後に `--draft --visual-checked` を使います。eALPS の保存証跡は `--verify` で、証跡不足と集計成功を区別できます。詳しい引数は各 skill の入口を参照してください。
-
-`scripts/rtk_codex_hook.py` は Codex PreToolUse 向けの RTK アダプタ、`scripts/agent-go-build` は明示した Go build を直列かつ低優先度で実行するローカル運用用スクリプトです。hook 設定と有効化はマシン側で行います。
+- `scripts/sync_installed_skills.py`: 個人 Skill、Claude 側 symlink、`agy-writer` ランタイム、ホストツールの同期スクリプト。
+- `scripts/rtk_codex_hook.py`: Codex PreToolUse 向けの RTK アダプタ。
+- `scripts/agent-go-build`: 指定した Go build を直列かつ低優先度で実行するローカル運用スクリプト。
