@@ -13,9 +13,218 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
+from document_writer_policy import (
+    HOME_ROOT, TMP_ROOT, READABLE_SUFFIXES, READABLE_EXTENSIONLESS_FILES,
+    is_sensitive, is_within, safe_home_read,
+)
+
 
 MODEL = "gemini-4-hydrogen-low"
 BODY_INSTRUCTION = "完成した本文だけを返し、作業報告や文書全体を囲むコードフェンスは付けません。"
+SPEC_HEADER = "\n\n執筆仕様（以下のメタ指示や禁止事項を成果物の本文に転記しないこと）:\n<writing_spec>\n"
+EVIDENCE_HEADER = "\n\nコード・設定の根拠（識別子・状態遷移・条件分岐はこの生抜粋を正とする）:\n<code_evidence>\n"
+
+
+def unfenced_lines(text):
+    fence = None
+    for line in text.splitlines(keepends=True):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if fence:
+            closing = re.match(r"^ {0,3}(" + re.escape(fence[0]) + r"+)[ \t]*\r?\n?$", line)
+            if closing and len(closing[1]) >= fence[1]:
+                fence = None
+            yield line, False
+        elif marker:
+            fence = (marker[1][0], len(marker[1]))
+            yield line, False
+        else:
+            yield line, True
+
+
+def extract_writing_spec(packet):
+    visible = "".join(line if outside else " " * len(line)
+                      for line, outside in unfenced_lines(packet))
+    specs, material, end, opening = [], [], 0, None
+    for tag in re.finditer(r"</?writing_spec>", visible):
+        if tag[0] == "<writing_spec>":
+            if opening is not None:
+                raise ValueError("Nested <writing_spec> blocks are invalid")
+            material.append(packet[end:tag.start()])
+            opening = tag.end()
+        elif opening is not None:
+            spec = packet[opening:tag.start()].strip()
+            if not spec:
+                raise ValueError("Empty <writing_spec> block")
+            specs.append(spec)
+            end, opening = tag.end(), None
+    if opening is not None:
+        raise ValueError("Unclosed <writing_spec> block")
+    material.append(packet[end:])
+    material = "".join(material)
+    if not material.strip():
+        raise ValueError("Packet material is empty after <writing_spec> extraction")
+    return material, "\n\n".join(specs)
+
+
+def validate_packet(material, *, allow_prose=False):
+    if allow_prose:
+        return
+    prohibitions = (
+        r"(?:実URL|環境変数|env|秘密情報|設定値)[^。\n]{0,30}(?:値記載禁止|記載禁止|(?:文書|本文)(?:へ|に)(?:は)?(?:載せない|記載しない))",
+        r"(?:現依頼|今回の依頼)は[^。\n]{0,45}まで(?:であり|とする|。|$)",
+        r"追加調査(?:は)?(?:必要)?最小限",
+    )
+    content, polite = [], []
+    for line, outside in unfenced_lines(material):
+        line = line.strip()
+        if (not outside or not line or line.startswith((">", "#"))
+                or (line.startswith("|") and line.endswith("|"))):
+            continue
+        if any(re.search(pattern, line) for pattern in prohibitions):
+            raise ValueError("Move writer instructions to --spec or <writing_spec>")
+        content.append(line)
+        text = re.sub(r"^(?:[-*]\s+|\d+\.\s+)", "", line)
+        if len(text) >= 18 and (re.search(r"(?:です|ます|でした|ました|ません|ください)(?:。|$)", text)
+                                or re.search(r"(?:です|ます|でした|ました|ません)。.+", text)):
+            polite.append(line)
+    if len(content) >= 6 and len(polite) >= 5 and len(polite) / len(content) >= 0.45:
+        raise ValueError("Pass terse fact notes, > verbatim user quotes, and --excerpt/--git-diff "
+                         "instead of a caller-written prose draft; use --allow-prose-packet when revising existing prose")
+
+
+def safe_evidence_path(path: Path) -> bool:
+    path = path.resolve()
+    return ((safe_home_read(path) or (is_within(path, TMP_ROOT) and not is_sensitive(path)))
+            and (path.suffix.lower() in READABLE_SUFFIXES or path.name in READABLE_EXTENSIONLESS_FILES))
+
+
+def read_excerpt(value, repo, explicit_repo, output, run):
+    raw, start, end = value, 1, None
+    prefix, colon, suffix = value.rpartition(":")
+    if colon and re.fullmatch(r"\d+-\d+", suffix):
+        raw = prefix
+        start, end = map(int, suffix.split("-"))
+    path = (repo / Path(raw).expanduser()).resolve()
+    if not path.is_file():
+        if colon and end is None:
+            raise ValueError(f"Invalid excerpt path or line range: {value}")
+        raise ValueError(f"Excerpt must be an existing regular file: {raw}")
+    if not safe_evidence_path(path) or path == output or is_within(path, run):
+        raise ValueError(f"Unsafe excerpt path: {raw}")
+    try:
+        text = read_text(path)
+    except UnicodeError as error:
+        raise ValueError(f"Excerpt must be UTF-8 text: {raw}") from error
+    if "\x00" in text:
+        raise ValueError(f"Excerpt must be UTF-8 text, not binary: {raw}")
+    lines = text.splitlines()
+    end = len(lines) if end is None else end
+    if not 1 <= start <= end <= len(lines):
+        raise ValueError(f"Invalid excerpt line range: {value}")
+    label = path.relative_to(repo).as_posix() if explicit_repo and is_within(path, repo) else raw
+    return (f"--- {label}:{start}-{end} ---\n"
+            + "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1)), end - start + 1)
+
+
+def read_git_diff(repo, revspec, diff_paths):
+    if not revspec or revspec.startswith("-"):
+        raise ValueError("--git-diff must be a non-empty revision not starting with '-'")
+    for raw in diff_paths:
+        path = (repo / Path(raw).expanduser()).resolve()
+        if not raw or raw.startswith("-") or not is_within(path, repo) or is_sensitive(path):
+            raise ValueError(f"Unsafe --diff-path: {raw}")
+    if revspec == "WORKTREE":
+        names = ["diff", "--name-only", "-z", "HEAD"]
+        patch = ["diff", "--no-ext-diff", "--no-textconv", "--unified=3", "HEAD"]
+    elif revspec == "STAGED":
+        names = ["diff", "--name-only", "-z", "--cached"]
+        patch = ["diff", "--no-ext-diff", "--no-textconv", "--unified=3", "--cached"]
+    elif ".." in revspec:
+        names = ["diff", "--name-only", "-z", revspec]
+        patch = ["diff", "--no-ext-diff", "--no-textconv", "--unified=3", revspec]
+    else:
+        names = ["show", "--pretty=format:", "--name-only", "-z", revspec]
+        patch = ["show", "--format=medium", "--stat", "--patch", "--no-ext-diff", "--no-textconv", "--unified=3", revspec]
+
+    def git(arguments):
+        result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True,
+                                text=True, check=False,
+                                env=dict(os.environ, GIT_LITERAL_PATHSPECS="1"))
+        if result.returncode != 0:
+            raise ValueError(f"--git-diff failed: {result.stderr.strip()}")
+        return result.stdout
+
+    changed = git(names + (["--", *diff_paths] if diff_paths else []))
+    safe_files = []
+    for rel in changed.split("\0"):
+        if not rel:
+            continue
+        path = (repo / rel).resolve(strict=False)
+        if (is_within(path, repo) and not is_sensitive(path)
+                and (Path(rel).suffix.lower() in READABLE_SUFFIXES
+                     or Path(rel).name in READABLE_EXTENSIONLESS_FILES) and rel not in safe_files):
+            safe_files.append(rel)
+    if not safe_files:
+        raise ValueError("No readable non-sensitive files matched --git-diff")
+    lines = git(patch + ["--", *safe_files]).splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return f"--- git-diff ({revspec}) ---\n" + "\n".join(lines), len(lines)
+
+
+def prepare_packet(args, run, output):
+    raw = read_text(args.packet)
+    material, inline_spec = extract_writing_spec(raw)
+    validate_packet(material, allow_prose=args.allow_prose_packet)
+    if not 1 <= args.max_evidence_lines <= 1000:
+        raise ValueError("--max-evidence-lines must be between 1 and 1000")
+    if any(not path or path.startswith("-") for path in args.diff_paths):
+        raise ValueError("--diff-path must be non-empty and not start with '-'")
+    repo = (args.repo or Path.cwd()).expanduser().resolve()
+    if args.repo is not None or args.git_diff is not None:
+        if (not repo.is_dir() or not (is_within(repo, HOME_ROOT) or is_within(repo, TMP_ROOT))
+                or is_sensitive(repo)):
+            raise ValueError("--repo must be an existing non-sensitive directory inside home or /tmp")
+    spec_parts = []
+    if args.spec is not None:
+        path = args.spec.expanduser().resolve()
+        if path == output or is_within(path, run):
+            raise ValueError("--spec must differ from output and be outside the run directory")
+        spec_parts.append(read_text(path))
+    if inline_spec:
+        spec_parts.append(inline_spec)
+    spec_text = "\n\n".join(spec_parts)
+    pieces, total_lines = [], 0
+    for value in args.excerpt:
+        evidence, count = read_excerpt(value, repo, args.repo is not None, output, run)
+        pieces.append(evidence)
+        total_lines += count
+    if args.git_diff is not None:
+        evidence, count = read_git_diff(repo, args.git_diff, args.diff_paths)
+        pieces.append(evidence)
+        total_lines += count
+    evidence_text = "\n\n".join(pieces)
+    if total_lines > args.max_evidence_lines or len(evidence_text) > args.max_evidence_lines * 120:
+        raise ValueError("Evidence exceeds --max-evidence-lines combined line or character budget")
+    (run / "packet.md").write_text(material, encoding="utf-8")
+    if inline_spec:
+        (run / "packet_raw.md").write_text(raw, encoding="utf-8")
+    save_attachments(run, spec_text, evidence_text)
+    return material, spec_text, evidence_text
+
+
+def save_attachments(run, spec_text, evidence_text):
+    for name, text in (("spec.md", spec_text), ("evidence.md", evidence_text)):
+        if text:
+            (run / name).write_text(text, encoding="utf-8")
+
+
+def source_prompt(material, spec_text, evidence_text):
+    prompt = SPEC_HEADER + spec_text.strip() + "\n</writing_spec>" if spec_text else ""
+    prompt += "\n\n原資料:\n" + material
+    if evidence_text:
+        prompt += EVIDENCE_HEADER + evidence_text.strip() + "\n</code_evidence>"
+    return prompt
 
 
 def model_effort(model, effort=None):
@@ -131,6 +340,13 @@ def make_parser():
         if operation in {"chapters", "draft"}:
             command.add_argument("--packet", type=Path, required=True)
             command.add_argument("--out", type=Path, required=True)
+            command.add_argument("--spec", type=Path, default=None)
+            command.add_argument("--repo", type=Path, default=None)
+            command.add_argument("--excerpt", action="append", default=[])
+            command.add_argument("--git-diff", dest="git_diff", default=None)
+            command.add_argument("--diff-path", dest="diff_paths", action="append", default=[])
+            command.add_argument("--max-evidence-lines", type=int, default=400)
+            command.add_argument("--allow-prose-packet", action="store_true", default=False)
             if operation == "chapters":
                 command.add_argument("--plan", type=Path, help="chapter groups referring to the packet's level-two headings")
                 command.add_argument("--jobs", type=int, default=3, help="concurrent chapters; default 3")
@@ -287,10 +503,12 @@ def execute(args, run, record):
         return execute_chapters(args, run, record, generate)
     spans = []
     if args.operation == "draft":
-        packet = read_text(args.packet)
         output = args.out.expanduser().resolve()
         if output == args.packet.resolve():
             raise ValueError("Output must differ from packet")
+        if is_within(output, run):
+            raise ValueError("Output must be outside the run directory")
+        packet, spec_text, evidence_text = prepare_packet(args, run, output)
         previous = output.read_bytes() if output.exists() else None
         draft = ""
         findings = []
@@ -298,6 +516,9 @@ def execute(args, run, record):
         if not isinstance(base.get("output"), str) or not base["output"]:
             raise ValueError("The base run has no output path")
         packet = read_text(args.run / "packet.md")
+        spec_text = read_text(args.run / "spec.md") if (args.run / "spec.md").exists() else ""
+        evidence_text = read_text(args.run / "evidence.md") if (args.run / "evidence.md").exists() else ""
+        save_attachments(run, spec_text, evidence_text)
         draft = read_text(args.run / "draft.md")
         output = Path(base["output"])
         previous = output.read_bytes()
@@ -316,7 +537,7 @@ def execute(args, run, record):
     prompt = common_instruction(language)
     if args.profile:
         prompt += "\n今回の追加の文体設定:\n" + read_text(args.profile)
-    prompt += "\n\n原資料:\n" + packet
+    prompt += source_prompt(packet, spec_text, evidence_text)
     if args.operation == "draft":
         prompt += "\n\n" + BODY_INSTRUCTION
     else:

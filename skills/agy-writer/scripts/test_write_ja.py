@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,441 @@ class WriterTests(unittest.TestCase):
         path.write_text(json.dumps([{"before": "外部キー列を追加する。", "evidence": "Storage mechanism is undecided.",
                                      "issue": "A foreign-key constraint has been added without a decision."}]), encoding="utf-8")
         return path
+
+    def draft_with(self, extra=(), text="Generated document"):
+        return self.run_cli("draft", ["--packet", str(self.packet), "--out", str(self.output), *extra], text)
+
+    def assert_preflight_failure(self, extra=(), error=None):
+        self.output.write_text("EXISTING")
+        (self.root / "args.json").unlink(missing_ok=True)
+        code, result = self.draft_with(extra)
+        self.assertEqual((code, result["status"]), (1, "failed"))
+        self.assertEqual(self.output.read_text(), "EXISTING")
+        self.assertFalse((self.root / "args.json").exists())
+        if error:
+            self.assertIn(error, result["error"])
+        return result
+
+    def test_new_cli_defaults_and_repeated_options_for_both_modes(self):
+        for mode in ("draft", "chapters"):
+            with self.subTest(mode=mode):
+                base = [mode, "--packet", "packet.md", "--out", "out.md"]
+                args = writer.make_parser().parse_args(base)
+                self.assertEqual((args.spec, args.repo, args.git_diff), (None, None, None))
+                self.assertEqual((args.excerpt, args.diff_paths, args.max_evidence_lines,
+                                  args.allow_prose_packet), ([], [], 400, False))
+                args = writer.make_parser().parse_args(base + ["--spec", "spec.md", "--repo", "/tmp",
+                    "--excerpt", "a.py:1-2", "--excerpt", "Makefile", "--git-diff", "WORKTREE",
+                    "--diff-path", "a.py", "--diff-path", "Makefile", "--max-evidence-lines", "1000",
+                    "--allow-prose-packet"])
+                self.assertEqual((args.spec, args.repo), (Path("spec.md"), Path("/tmp")))
+                self.assertEqual(args.excerpt, ["a.py:1-2", "Makefile"])
+                self.assertEqual(args.diff_paths, ["a.py", "Makefile"])
+                self.assertTrue(args.allow_prose_packet)
+
+    def test_spec_extraction_ignores_fences_and_preserves_untagged_packet(self):
+        for fence in ("```", "~~~~"):
+            packet = f"Facts\r\n{fence}xml\r\n<writing_spec>example</writing_spec>\r\n{fence}\r\n"
+            self.assertEqual(writer.extract_writing_spec(packet), (packet, ""))
+            material, spec = writer.extract_writing_spec(
+                "<writing_spec>first</writing_spec>\n" + packet + "<writing_spec>second</writing_spec>")
+            self.assertEqual(material, "\n" + packet)
+            self.assertEqual(spec, "first\n\nsecond")
+        for packet in ("Facts\n<writing_spec>unclosed", "Facts<writing_spec> \n</writing_spec>",
+                       "<writing_spec>only spec</writing_spec>",
+                       "Facts<writing_spec>nested<writing_spec>x</writing_spec></writing_spec>"):
+            with self.subTest(packet=packet), self.assertRaises(ValueError):
+                writer.extract_writing_spec(packet)
+
+    def test_spec_and_evidence_framing_and_audit_files(self):
+        raw = "<writing_spec>環境変数は本文に記載しない</writing_spec>\nFACTS\n"
+        self.packet.write_text(raw)
+        spec = self.root / "spec.md"
+        spec.write_text("FORMAT_ONLY")
+        source = self.root / "source.py"
+        source.write_text("first\nstate = 'ready'\nthird\n")
+        code, result = self.draft_with(["--spec", str(spec), "--repo", str(self.root),
+                                        "--excerpt", "source.py:2-3"])
+        self.assertEqual(code, 0)
+        run = Path(result["run_dir"])
+        self.assertEqual((run / "packet_raw.md").read_text(), raw)
+        self.assertEqual((run / "packet.md").read_text(), "\nFACTS\n")
+        self.assertEqual((run / "spec.md").read_text(), "FORMAT_ONLY\n\n環境変数は本文に記載しない")
+        evidence = "--- source.py:2-3 ---\n2: state = 'ready'\n3: third"
+        self.assertEqual((run / "evidence.md").read_text(), evidence)
+        prompt = json.loads((self.root / "args.json").read_text())[-1]
+        framed = (writer.SPEC_HEADER + (run / "spec.md").read_text() + "\n</writing_spec>"
+                  + "\n\n原資料:\n\nFACTS\n" + writer.EVIDENCE_HEADER + evidence + "\n</code_evidence>")
+        self.assertIn(framed, prompt)
+
+    def test_spec_only_file_keeps_packet_bytes_and_no_raw_copy(self):
+        spec = self.root / "spec.md"
+        spec.write_text("SPEC")
+        code, result = self.draft_with(["--spec", str(spec)])
+        self.assertEqual(code, 0)
+        run = Path(result["run_dir"])
+        self.assertEqual((run / "packet.md").read_bytes(), self.packet.read_bytes())
+        self.assertFalse((run / "packet_raw.md").exists())
+
+    def test_preflight_meta_patterns_and_invalid_inline_spec_preserve_output(self):
+        for material in ("実URLの値記載禁止", "環境変数は文書へ載せない", "envは本文には記載しない",
+                         "秘密情報の記載禁止", "設定値を本文に記載しない", "現依頼は設計までであり実装しない",
+                         "今回の依頼は調査まで。", "追加調査は必要最小限"):
+            with self.subTest(material=material):
+                self.packet.write_text(material)
+                self.assert_preflight_failure(error="--spec")
+        for material in ("facts<writing_spec>", "facts<writing_spec> </writing_spec>",
+                         "<writing_spec>spec only</writing_spec>"):
+            self.packet.write_text(material)
+            self.assert_preflight_failure(error="writing_spec")
+
+    def test_polite_draft_detection_exemptions_and_explicit_bypass(self):
+        prose = [f"この処理の状態と条件を具体的に説明する文章その{i}です。" for i in range(6)]
+        self.packet.write_text("\n".join(prose))
+        self.assert_preflight_failure(error="--allow-prose-packet")
+        code, _ = self.draft_with(["--allow-prose-packet"])
+        self.assertEqual(code, 0)
+        self.packet.write_text("環境変数は本文に記載しない")
+        self.assertEqual(self.draft_with(["--allow-prose-packet"])[0], 0)
+        for fence in ("```", "~~~"):
+            material = ("# 環境変数は本文に記載しない\n| envは記載禁止 |\n"
+                        "> 実URLは本文に載せない\n" + "\n".join("> " + line for line in prose)
+                        + f"\n{fence}text\n追加調査は最小限\n" + "\n".join(prose) + f"\n{fence}")
+            writer.validate_packet(material)
+        for prefix in ("", "- ", "* ", "1. "):
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(ValueError, "terse fact notes"):
+                writer.validate_packet("\n".join(prefix + line for line in prose))
+        writer.validate_packet("\n".join(prose[:4] + ["fact"] * 2))
+        writer.validate_packet("\n".join(prose[:5] + ["fact"] * 7))
+        writer.validate_packet("\n".join(prose[:5]))
+        with self.assertRaises(ValueError):
+            writer.validate_packet("\n".join(prose[:5] + ["fact"] * 6))
+        with self.assertRaises(ValueError):
+            writer.validate_packet("\n".join(line + "後続の説明" for line in prose))
+        with self.assertRaisesRegex(ValueError, "--spec"):
+            writer.validate_packet("|環境変数は本文に記載しない")
+
+    def test_excerpt_labels_colon_paths_ranges_and_cwd_default(self):
+        run = self.root / "run"
+        run.mkdir()
+        for name in ("source.py", "part:source.py", "C:source.py", "literal.py:bad-range"):
+            source = self.root / name
+            source.write_text("one\ntwo\nthree\n")
+            # The colon filename itself needs a readable suffix.
+            if name.endswith("bad-range"):
+                with self.assertRaisesRegex(ValueError, "Unsafe"):
+                    writer.read_excerpt(name, self.root, True, self.output, run)
+                continue
+            evidence, count = writer.read_excerpt(name + ":2-3", self.root, True, self.output, run)
+            self.assertEqual((evidence, count), (f"--- {name}:2-3 ---\n2: two\n3: three", 2))
+        with patch.object(writer.Path, "cwd", return_value=self.root):
+            args = writer.make_parser().parse_args(["draft", "--packet", str(self.packet),
+                "--out", str(self.output), "--excerpt", "source.py"])
+            _, _, evidence = writer.prepare_packet(args, run, self.output)
+        self.assertEqual(evidence, "--- source.py:1-3 ---\n1: one\n2: two\n3: three")
+        outside = self.root / "outside.py"
+        outside.write_text("outside")
+        subdir = self.root / "subdir"
+        subdir.mkdir()
+        evidence, _ = writer.read_excerpt(str(outside), subdir, True, self.output, run)
+        self.assertTrue(evidence.startswith(f"--- {outside}:1-1 ---"))
+
+    def test_excerpt_and_repository_failures_never_invoke_writer(self):
+        source = self.root / "source.py"
+        source.write_text("one\ntwo\n")
+        sensitive = self.root / "credentials.json"
+        sensitive.write_text("PRIVATE")
+        link = self.root / "linked.py"
+        link.symlink_to(sensitive)
+        directory = self.root / "directory.py"
+        directory.mkdir()
+        binary = self.root / "binary.py"
+        binary.write_bytes(b"\xff\x00")
+        nul = self.root / "nul.py"
+        nul.write_bytes(b"a\x00b")
+        empty = self.root / "empty.py"
+        empty.write_text(" \n")
+        unreadable = self.root / "source.png"
+        unreadable.write_text("not allowed")
+        for value in ("source.py:0-1", "source.py:2-1", "source.py:1-3", "source.py:1-x",
+                      "source.py:1", "missing.py", "directory.py", "credentials.json", "linked.py",
+                      "binary.py", "nul.py", "empty.py", "source.png", str(self.output)):
+            with self.subTest(value=value):
+                self.assert_preflight_failure(["--repo", str(self.root), "--excerpt", value])
+        for repo in (self.root / "missing", source, Path("/etc"), self.root / ".ssh"):
+            with self.subTest(repo=repo):
+                self.assert_preflight_failure(["--repo", str(repo)], "--repo")
+        for value in ("0", "-1", "1001"):
+            self.assert_preflight_failure(["--max-evidence-lines", value], "--max-evidence-lines")
+        self.assert_preflight_failure(["--spec", str(self.output)], "--spec")
+        for value in ("", "-option"):
+            self.assert_preflight_failure(["--diff-path=" + value], "--diff-path")
+
+    def test_run_inputs_and_sensitive_paths_fail_closed_without_reading(self):
+        run = self.root / "run"
+        run.mkdir()
+        source = run / "source.py"
+        source.write_text("source")
+        spec = run / "spec-input.md"
+        spec.write_text("spec")
+        for extra in (["--excerpt", str(source)], ["--spec", str(spec)]):
+            args = writer.make_parser().parse_args(["draft", "--packet", str(self.packet),
+                "--out", str(self.output), *extra])
+            self.output.write_text("EXISTING")
+            with patch.object(writer, "generate") as generate, self.assertRaises(ValueError):
+                writer.execute(args, run, {})
+            generate.assert_not_called()
+            self.assertEqual(self.output.read_text(), "EXISTING")
+        for path in (self.root / ".ssh" / "file.py", self.root / "credentials.json",
+                     self.root / ".env", Path("/etc/example.py")):
+            self.assertFalse(writer.safe_evidence_path(path))
+        self.assertTrue(writer.safe_evidence_path(self.root / "Makefile"))
+        self.assertTrue(writer.safe_evidence_path(self.root / "source.PY"))
+        with patch.object(writer, "safe_home_read", return_value=True):
+            self.assertTrue(writer.safe_evidence_path(writer.HOME_ROOT / "source.py"))
+
+    def test_output_in_run_is_preserved_before_saving_attachments(self):
+        run = self.root / "run"
+        run.mkdir()
+        spec = self.root / "spec.md"
+        spec.write_text("SPEC")
+        self.packet.write_text("<writing_spec>INLINE</writing_spec>FACTS")
+        for name in ("packet.md", "packet_raw.md", "spec.md", "evidence.md"):
+            output = run / name
+            output.write_text("EXISTING")
+            args = writer.make_parser().parse_args(["draft", "--packet", str(self.packet),
+                "--spec", str(spec), "--out", str(output)])
+            with patch.object(writer, "generate") as generate, self.assertRaises(ValueError):
+                writer.execute(args, run, {})
+            generate.assert_not_called()
+            self.assertEqual(output.read_text(), "EXISTING")
+
+    def test_combined_evidence_line_and_character_budgets(self):
+        source = self.root / "source.py"
+        source.write_text("one\ntwo\n")
+        extra = ["--repo", str(self.root), "--excerpt", "source.py", "--excerpt", "source.py"]
+        self.assert_preflight_failure(extra + ["--max-evidence-lines", "3"], "budget")
+        self.assertEqual(self.draft_with(extra + ["--max-evidence-lines", "4"])[0], 0)
+        source.write_text("x" * 121)
+        self.assert_preflight_failure(["--excerpt", str(source), "--max-evidence-lines", "1"], "budget")
+        source.write_text("x\n" * 1000)
+        self.assertEqual(self.draft_with(["--excerpt", str(source), "--max-evidence-lines", "1000"])[0], 0)
+        self.assert_preflight_failure(["--excerpt", str(source)], "budget")
+
+    def test_git_commands_filter_sensitive_escaping_and_duplicate_paths(self):
+        cases = {
+            "WORKTREE": (["diff", "--name-only", "-z", "HEAD"],
+                         ["diff", "--no-ext-diff", "--no-textconv", "--unified=3", "HEAD"]),
+            "STAGED": (["diff", "--name-only", "-z", "--cached"],
+                       ["diff", "--no-ext-diff", "--no-textconv", "--unified=3", "--cached"]),
+            "base..tip": (["diff", "--name-only", "-z", "base..tip"],
+                          ["diff", "--no-ext-diff", "--no-textconv", "--unified=3", "base..tip"]),
+            "tip": (["show", "--pretty=format:", "--name-only", "-z", "tip"],
+                    ["show", "--format=medium", "--stat", "--patch", "--no-ext-diff", "--no-textconv", "--unified=3", "tip"]),
+        }
+        changed = "source.py\0credentials.json\0../escape.py\0source.png\0source.py\0Makefile\0"
+        for rev, (names, command) in cases.items():
+            with self.subTest(rev=rev), patch.object(writer.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, changed, ""),
+                subprocess.CompletedProcess([], 0, "@@ patch @@\n+line\n \t\n\n", "")]) as git:
+                evidence, count = writer.read_git_diff(self.root, rev, ["source.py"])
+                self.assertEqual((evidence, count), (f"--- git-diff ({rev}) ---\n@@ patch @@\n+line", 2))
+                self.assertEqual(git.call_args_list[0].args[0],
+                                 ["git", "-C", str(self.root), *names, "--", "source.py"])
+                self.assertEqual(git.call_args_list[1].args[0],
+                                 ["git", "-C", str(self.root), *command, "--", "source.py", "Makefile"])
+                self.assertEqual(git.call_args.kwargs["env"]["GIT_LITERAL_PATHSPECS"], "1")
+        with patch.object(writer.subprocess, "run") as git:
+            for rev, paths in (("-bad", []), ("", []), ("HEAD", [""]), ("HEAD", ["-bad"]),
+                               ("HEAD", ["../escape.py"]), ("HEAD", ["credentials.json"]),
+                               ("HEAD", [str(self.root.parent / "escape.py")])):
+                with self.subTest(rev=rev, paths=paths), self.assertRaises(ValueError):
+                    writer.read_git_diff(self.root, rev, paths)
+            git.assert_not_called()
+
+    def init_git_fixture(self):
+        git = shutil.which("git")
+        self.assertIsNotNone(git)
+        (self.root / "bin" / "git").symlink_to(git)
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        def command(*args):
+            return subprocess.run([git, "-C", str(self.root), *args], env=self.env,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        command("init", "-q")
+        source = self.root / "source.py"
+        source.write_text("old_value = 1\n")
+        # Only this fixture file is staged; generated files stay untracked.
+        command("add", "source.py")
+        command("-c", "user.name=Offline Test", "-c", "user.email=offline@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base")
+        base = command("rev-parse", "HEAD")
+        source.write_text("new_value = 2\n")
+        command("add", "source.py")
+        command("-c", "user.name=Offline Test", "-c", "user.email=offline@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "change")
+        return command, source, base
+
+    def test_real_offline_git_diff_modes_and_combined_budget(self):
+        command, source, base = self.init_git_fixture()
+        source.write_text("staged_value = 3\n")
+        command("add", "source.py")
+        source.write_text("worktree_value = 4\n")
+        for rev, expected in (("WORKTREE", "+worktree_value = 4"), ("STAGED", "+staged_value = 3"),
+                              (base + "..HEAD", "+new_value = 2"), ("HEAD", "+new_value = 2")):
+            with self.subTest(rev=rev):
+                code, result = self.draft_with(["--repo", str(self.root), "--git-diff", rev,
+                                                "--diff-path", "source.py"])
+                self.assertEqual(code, 0, result)
+                evidence = (Path(result["run_dir"]) / "evidence.md").read_text()
+                self.assertIn(expected, evidence)
+                self.assertIn(evidence, json.loads((self.root / "args.json").read_text())[-1])
+        _, result = self.draft_with(["--repo", str(self.root), "--git-diff", "WORKTREE"])
+        count = len((Path(result["run_dir"]) / "evidence.md").read_text().splitlines()) - 1
+        self.assert_preflight_failure(["--repo", str(self.root), "--git-diff", "WORKTREE",
+                                      "--excerpt", "source.py", "--max-evidence-lines", str(count)], "budget")
+
+    def test_git_diff_never_runs_textconv_or_leaks_external_contents(self):
+        command, source, base = self.init_git_fixture()
+        external = tempfile.TemporaryDirectory()
+        self.addCleanup(external.cleanup)
+        external_root = Path(external.name)
+        secret = external_root / "private.txt"
+        secret.write_text("EXTERNAL_CONTENT_MUST_NOT_LEAK\n", encoding="utf-8")
+        marker = external_root / "textconv-ran"
+        converter = external_root / "textconv"
+        converter.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text('executed')\n"
+            f"print(pathlib.Path({str(secret)!r}).read_text())\n"
+            "print(pathlib.Path(sys.argv[1]).read_text())\n", encoding="utf-8")
+        converter.chmod(0o700)
+        (self.root / ".gitattributes").write_text("source.py diff=offline\n", encoding="utf-8")
+        command("config", "diff.offline.textconv", str(converter))
+        command("add", ".gitattributes")
+        command("-c", "user.name=Offline Test", "-c", "user.email=offline@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "textconv fixture")
+        source.write_text("staged_value = 3\n")
+        command("add", "source.py")
+        source.write_text("worktree_value = 4\n")
+        for rev, expected in (("WORKTREE", "+worktree_value = 4"), ("STAGED", "+staged_value = 3"),
+                              (base + "..HEAD", "+new_value = 2"), ("HEAD~1", "+new_value = 2")):
+            with self.subTest(rev=rev), patch.dict(os.environ, self.env):
+                marker.unlink(missing_ok=True)
+                evidence, count = writer.read_git_diff(self.root, rev, ["source.py"])
+                self.assertFalse(marker.exists(), "read_git_diff executed the textconv driver")
+                self.assertNotIn(secret.read_text().strip(), evidence)
+                self.assertIn(expected, evidence)
+                self.assertGreater(count, 0)
+        # Confirm this fixture would execute the driver and expose the external contents.
+        converted = command("diff", "--textconv", "HEAD", "--", "source.py")
+        self.assertTrue(marker.exists())
+        self.assertIn(secret.read_text().strip(), converted)
+
+    def test_git_diff_handles_japanese_paths_with_quote_path_enabled(self):
+        command, _, _ = self.init_git_fixture()
+        command("config", "core.quotePath", "true")
+        name = "設計.md"
+        source = self.root / name
+        source.write_text("old design\n", encoding="utf-8")
+        command("add", "--", name)
+        command("-c", "user.name=Offline Test", "-c", "user.email=offline@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "initial design")
+        base = command("rev-parse", "HEAD")
+        source.write_text("new design\n", encoding="utf-8")
+        command("add", "--", name)
+        command("-c", "user.name=Offline Test", "-c", "user.email=offline@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "change design")
+        source.write_text("staged design\n", encoding="utf-8")
+        command("add", "--", name)
+        source.write_text("worktree design\n", encoding="utf-8")
+        for rev, expected in (("WORKTREE", "+worktree design"), ("STAGED", "+staged design"),
+                              (base + "..HEAD", "+new design"), ("HEAD", "+new design")):
+            for paths in ([], ["--diff-path", name]):
+                with self.subTest(rev=rev, paths=paths):
+                    code, result = self.draft_with(["--repo", str(self.root), "--git-diff", rev, *paths])
+                    self.assertEqual(code, 0, result)
+                    evidence = (Path(result["run_dir"]) / "evidence.md").read_text(encoding="utf-8")
+                    self.assertIn(expected, evidence)
+
+    def test_git_safe_file_names_are_literal_pathspecs(self):
+        command, _, _ = self.init_git_fixture()
+        literal = self.root / "*.json"
+        literal.write_text('{"safe": true}\n')
+        sensitive = self.root / "credentials.json"
+        sensitive.write_text("PRIVATE_VALUE_MUST_NOT_BE_ATTACHED")
+        command("add", "--", "*.json", "credentials.json")
+        code, result = self.draft_with(["--repo", str(self.root), "--git-diff", "STAGED"])
+        self.assertEqual(code, 0, result)
+        evidence = (Path(result["run_dir"]) / "evidence.md").read_text()
+        self.assertIn('{"safe": true}', evidence)
+        self.assertNotIn("credentials.json", evidence)
+        self.assertNotIn("PRIVATE_VALUE_MUST_NOT_BE_ATTACHED", evidence)
+
+    def test_git_failures_preserve_output_and_never_invoke_writer(self):
+        command, _, _ = self.init_git_fixture()
+        sensitive = self.root / "credentials.json"
+        sensitive.write_text("old secret")
+        command("add", "credentials.json")
+        for extra, error in ((["--git-diff=-bad"], "--git-diff"),
+                             (["--git-diff", "missing-revision"], "--git-diff failed"),
+                             (["--git-diff", "STAGED"], "No readable non-sensitive"),
+                             (["--git-diff", "HEAD", "--diff-path", "missing.py"], "No readable non-sensitive"),
+                             (["--git-diff", "HEAD", "--diff-path", "credentials.json"], "Unsafe"),
+                             (["--git-diff", "HEAD", "--diff-path", "../escape.py"], "Unsafe")):
+            with self.subTest(extra=extra):
+                self.assert_preflight_failure(["--repo", str(self.root), *extra], error)
+        self.assert_preflight_failure(["--repo", str(self.root / "bin"), "--git-diff", "WORKTREE"],
+                                      "No readable non-sensitive")
+        # A non-repository also fails before generation.
+        outside = Path(tempfile.mkdtemp(dir=self.root.parent))
+        self.addCleanup(shutil.rmtree, outside)
+        self.assert_preflight_failure(["--repo", str(outside), "--git-diff", "WORKTREE"], "--git-diff failed")
+
+    def test_mocked_git_patch_failure_and_symlink_filter_preserve_output(self):
+        run = self.root / "run"
+        run.mkdir()
+        link = self.root / "source.py"
+        sensitive = self.root / "credentials.json"
+        sensitive.write_text("PRIVATE")
+        link.symlink_to(sensitive)
+        args = writer.make_parser().parse_args(["draft", "--packet", str(self.packet),
+            "--out", str(self.output), "--repo", str(self.root), "--git-diff", "HEAD"])
+        for results in ([subprocess.CompletedProcess([], 0, "source.py\0", "")],
+                        [subprocess.CompletedProcess([], 0, "safe.py\0", ""),
+                         subprocess.CompletedProcess([], 1, "", "patch failed")]):
+            self.output.write_text("EXISTING")
+            with patch.object(writer.subprocess, "run", side_effect=results), \
+                    patch.object(writer, "generate") as generate, self.assertRaises(ValueError):
+                writer.execute(args, run, {})
+            generate.assert_not_called()
+            self.assertEqual(self.output.read_text(), "EXISTING")
+
+    def test_default_git_repo_and_combined_character_budget_fail_before_writer(self):
+        run = self.root / "run"
+        run.mkdir()
+        source = self.root / "source.py"
+        source.write_text("x" * 90)
+        args = writer.make_parser().parse_args(["draft", "--packet", str(self.packet),
+            "--out", str(self.output), "--excerpt", "source.py", "--git-diff", "HEAD",
+            "--max-evidence-lines", "2"])
+        self.output.write_text("EXISTING")
+        results = [subprocess.CompletedProcess([], 0, "source.py\0", ""),
+                   subprocess.CompletedProcess([], 0, "+" + "y" * 120, "")]
+        with patch.object(writer.Path, "cwd", return_value=self.root), \
+                patch.object(writer.subprocess, "run", side_effect=results) as git, \
+                patch.object(writer, "generate") as generate, self.assertRaisesRegex(ValueError, "budget"):
+            writer.execute(args, run, {})
+        self.assertEqual(git.call_args.args[0][:3], ["git", "-C", str(self.root)])
+        generate.assert_not_called()
+        self.assertEqual(self.output.read_text(), "EXISTING")
+        with patch.object(writer.Path, "cwd", return_value=Path("/etc")), \
+                patch.object(writer.subprocess, "run") as git, \
+                patch.object(writer, "generate") as generate, self.assertRaisesRegex(ValueError, "--repo"):
+            writer.execute(args, run, {})
+        git.assert_not_called()
+        generate.assert_not_called()
+        self.assertEqual(self.output.read_text(), "EXISTING")
 
     def test_draft_keeps_prompt_out_of_stdout_and_uses_literal_arguments(self):
         self.packet.write_text("Literal: `command` $(another) \"quotes\"\n", encoding="utf-8")

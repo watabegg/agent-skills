@@ -72,6 +72,142 @@ class ChapterTests(unittest.TestCase):
     def calls(self):
         return [json.loads(p.read_text()) for p in self.events.glob("*.json")]
 
+    def test_chapters_and_chained_repairs_inherit_spec_and_evidence(self):
+        original = self.packet.read_text()
+        raw = "<writing_spec>INLINE_SPEC_ONLY</writing_spec>\n" + original
+        self.packet.write_text(raw)
+        spec = self.root / "spec.md"
+        spec.write_text("FILE_SPEC_ONLY")
+        source = self.root / "source.py"
+        source.write_text("state = 'ready'\n")
+        code, base = self.invoke(extra=["--spec", str(spec), "--repo", str(self.root),
+                                        "--excerpt", "source.py:1-1"])
+        self.assertEqual(code, 0, base)
+        run = Path(base["run_dir"])
+        expected_spec = "FILE_SPEC_ONLY\n\nINLINE_SPEC_ONLY"
+        expected_evidence = "--- source.py:1-1 ---\n1: state = 'ready'"
+        self.assertEqual((run / "packet_raw.md").read_text(), raw)
+        material = (run / "packet.md").read_text()
+        self.assertEqual(material, "\n" + original)
+        for call in self.calls():
+            prompt = call["argv"][-1]
+            self.assertLess(prompt.index("<writing_spec>"), prompt.index("原資料:"))
+            self.assertIn(expected_spec + "\n</writing_spec>", prompt)
+            self.assertIn(expected_evidence + "\n</code_evidence>", prompt)
+            self.assertNotIn("INLINE_SPEC_ONLY", prompt.split("原資料:", 1)[1].split("<code_evidence>")[0])
+        findings = self.root / "findings.json"
+        # The live inputs can change; repair must retain the captured attachments.
+        self.packet.write_text("CHANGED_PACKET")
+        spec.write_text("CHANGED_SPEC")
+        source.unlink()
+        for before in ("initial A", "fixed A"):
+            findings.write_text(json.dumps([{"before": before, "evidence": "Original condition",
+                                             "issue": "Condition changed"}]))
+            code, result = self.invoke(operation="repair", extra=["--run", str(run), "--findings", str(findings)])
+            self.assertEqual((code, result["status"]), (0, "needs_review"))
+            run = Path(result["run_dir"])
+            self.assertEqual((run / "packet.md").read_text(), material)
+            self.assertEqual((run / "spec.md").read_text(), expected_spec)
+            self.assertEqual((run / "evidence.md").read_text(), expected_evidence)
+            prompt = (run / "prompt.md").read_text()
+            self.assertIn(expected_spec + "\n</writing_spec>\n\n原資料:\n" + material, prompt)
+            self.assertIn(expected_evidence + "\n</code_evidence>", prompt)
+            self.assertNotIn("<writing_spec>", prompt.split("原資料:", 1)[1])
+
+    def test_chapter_preflight_and_attachment_errors_never_spawn_writers(self):
+        original = self.packet.read_text()
+        source = self.root / "source.py"
+        source.write_text("one\ntwo\n")
+        sensitive = self.root / "credentials.json"
+        sensitive.write_text("PRIVATE")
+        binary = self.root / "binary.py"
+        binary.write_bytes(b"\xff")
+        link = self.root / "linked.py"
+        link.symlink_to(sensitive)
+        cases = [
+            ("追加調査は必要最小限\n" + original, []),
+            ("<writing_spec>unclosed\n" + original, []),
+            ("<writing_spec></writing_spec>\n" + original, []),
+            ("<writing_spec>spec only</writing_spec>", []),
+            ("\n".join(f"この処理の状態と条件を具体的に説明する文章その{i}です。" for i in range(6)), []),
+            (original, ["--spec", str(self.output)]),
+            (original, ["--repo", str(self.root / "missing")]),
+            (original, ["--excerpt", str(source) + ":0-1"]),
+            (original, ["--excerpt", str(source) + ":1-3"]),
+            (original, ["--excerpt", str(source) + ":1-x"]),
+            (original, ["--excerpt", str(self.root / "missing.py")]),
+            (original, ["--excerpt", str(sensitive)]),
+            (original, ["--excerpt", str(link)]),
+            (original, ["--excerpt", str(binary)]),
+            (original, ["--excerpt", str(self.output)]),
+            (original, ["--excerpt", str(source), "--max-evidence-lines", "1"]),
+            (original, ["--max-evidence-lines", "0"]),
+            (original, ["--max-evidence-lines", "1001"]),
+            (original, ["--git-diff=-option"]),
+            (original, ["--diff-path="]),
+            (original, ["--diff-path=-option"]),
+            (original, ["--git-diff", "HEAD", "--repo", str(self.root), "--diff-path", "credentials.json"]),
+            (original, ["--git-diff", "HEAD", "--repo", str(self.root), "--diff-path", "../escape.py"]),
+        ]
+        self.output.write_text("EXISTING")
+        for packet, extra in cases:
+            with self.subTest(packet=packet[:50], extra=extra):
+                self.packet.write_text(packet)
+                code, result = self.invoke(extra=extra)
+                self.assertEqual((code, result["status"]), (1, "failed"))
+                self.assertEqual(self.output.read_text(), "EXISTING")
+                self.assertEqual(self.calls(), [])
+        source.write_text("x" * 121)
+        self.packet.write_text(original)
+        code, result = self.invoke(extra=["--excerpt", str(source), "--max-evidence-lines", "1"])
+        self.assertEqual((code, result["status"]), (1, "failed"))
+        self.assertIn("budget", result["error"])
+        self.assertEqual(self.output.read_text(), "EXISTING")
+        self.assertEqual(self.calls(), [])
+
+    def test_chapter_prose_bypass_and_quoted_material(self):
+        prose = "\n".join(f"この処理の状態と条件を具体的に説明する文章その{i}です。" for i in range(6))
+        self.packet.write_text(prose)
+        code, result = self.invoke(plan=False, extra=["--allow-prose-packet"])
+        self.assertEqual((code, result["status"]), (0, "needs_review"))
+        self.packet.write_text("\n".join("> " + line for line in prose.splitlines()))
+        self.assertEqual(self.invoke(plan=False)[0], 0)
+
+    def test_chapter_git_evidence_and_failures_use_no_live_services(self):
+        git = self.root / "bin" / "git"
+        git.write_text("#!/usr/bin/env python3\n"
+                       "import os, sys\n"
+                       "if '--name-only' in sys.argv:\n"
+                       "    val = os.environ.get('GIT_NAMES', 'source.py')\n"
+                       "    sys.stdout.write(val + ('\\0' if val else ''))\n"
+                       "else:\n"
+                       "    print('@@ patch @@\\n+state = 1')\n"
+                       "    raise SystemExit(int(os.environ.get('GIT_PATCH_EXIT', '0')))\n")
+        git.chmod(0o700)
+        extra = ["--repo", str(self.root), "--git-diff", "WORKTREE"]
+        code, base = self.invoke(extra=extra)
+        self.assertEqual((code, base["status"]), (0, "needs_review"))
+        evidence = (Path(base["run_dir"]) / "evidence.md").read_text()
+        self.assertEqual(evidence, "--- git-diff (WORKTREE) ---\n@@ patch @@\n+state = 1")
+        for call in self.calls():
+            self.assertIn(evidence + "\n</code_evidence>", call["argv"][-1])
+        for event in self.events.glob("*.json"):
+            event.unlink()
+        source = self.root / "source.py"
+        source.write_text("one\n")
+        self.output.write_text("EXISTING")
+        for more, env, error in (([], {"GIT_NAMES": "credentials.json"}, "No readable non-sensitive"),
+                                 ([], {"GIT_NAMES": "../escape.py"}, "No readable non-sensitive"),
+                                 ([], {"GIT_NAMES": "source.png"}, "No readable non-sensitive"),
+                                 ([], {"GIT_PATCH_EXIT": "1"}, "--git-diff failed"),
+                                 (["--excerpt", "source.py", "--max-evidence-lines", "2"], {}, "budget")):
+            with self.subTest(more=more, env=env):
+                code, result = self.invoke(extra=extra + more, environment=env)
+                self.assertEqual((code, result["status"]), (1, "failed"))
+                self.assertIn(error, result["error"])
+                self.assertEqual(self.output.read_text(), "EXISTING")
+                self.assertEqual(self.calls(), [])
+
     def test_chapter_quota_fails_without_retry_or_replacing_output(self):
         self.output.write_text("EXISTING")
         code, result = self.invoke(environment={"QUOTA_ERROR": "1"})

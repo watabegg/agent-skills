@@ -5,7 +5,8 @@ import re
 import subprocess
 import time
 
-from write_ja import atomic_write, read_text, save_json, common_instruction, BODY_INSTRUCTION
+from write_ja import (atomic_write, read_text, save_json, common_instruction, BODY_INSTRUCTION,
+                      prepare_packet, source_prompt)
 
 
 def sections(packet):
@@ -89,14 +90,14 @@ def prepare(packet, plan):
 def execute_chapters(args, run, record, generate):
     if args.jobs <= 0:
         raise ValueError("jobs must be positive")
-    packet = read_text(args.packet)
+    output = args.out.expanduser().resolve()
+    inputs = [args.packet, args.plan, args.profile, args.spec]
+    if output.is_relative_to(run) or any(output == p.expanduser().resolve() for p in inputs if p):
+        raise ValueError("Output must differ from inputs and be outside the run directory")
+    packet, spec_text, evidence_text = prepare_packet(args, run, output)
     plan = json.loads(read_text(args.plan)) if args.plan else None
     title, tasks = prepare(packet, plan)
     profile = read_text(args.profile) if args.profile else ""
-    output = args.out.expanduser().resolve()
-    inputs = [args.packet, args.plan, args.profile]
-    if output.is_relative_to(run) or any(output == p.expanduser().resolve() for p in inputs if p):
-        raise ValueError("Output must differ from inputs and be outside the run directory")
     previous = output.read_bytes() if output.exists() else None
     (run / "packet.md").write_bytes(packet.encode("utf-8"))
     if plan is not None:
@@ -121,7 +122,7 @@ def execute_chapters(args, run, record, generate):
             prompt += "\n共通の背景は文脈として使い、この章の材料を説明してください。他の章の説明を繰り返さないでください。"
         if profile:
             prompt += "\n今回の追加の文体設定:\n" + profile
-        prompt += "\n\n原資料:\n" + evidence + "\n\n" + BODY_INSTRUCTION
+        prompt += source_prompt(evidence, spec_text, evidence_text) + "\n\n" + BODY_INSTRUCTION
         destination = folder / "write"
         destination.mkdir(mode=0o700)
         phase_record = {"operation": "write", "run_dir": str(destination)}

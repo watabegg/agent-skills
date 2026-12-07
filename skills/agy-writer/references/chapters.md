@@ -19,7 +19,7 @@ agent-write-ja chapters --language ja --packet packet.md --plan chapters.json --
 ```
 
 - Every level-two section must appear exactly once in `shared` or a chapter. Unknown, duplicate and unassigned names fail before generation. Headings inside fenced code are ignored.
-- The preamble and `shared` sections reach every chapter as context. Each chapter selects one or more sections in reading order. Packet structure can influence the prose; headings are material organization, not mandatory output wording.
+- The preamble, `shared` sections, `<writing_spec>` (or `--spec`), and `--excerpt` / `--git-diff` code evidence reach every chapter as shared context. Pre-flight validation, the evidence line budget (default 400 lines via `--max-evidence-lines`), and sensitive-path checks run once upfront before any model call. Each chapter selects one or more sections in reading order. Packet structure can influence the prose; headings are material organization, not mandatory output wording.
 - Each chapter uses one fresh Gemini writer. There is no separate edit phase. `--jobs` controls concurrent chapters (default 3); assembly preserves plan order. An optional positive `target_chars` is a target, not a truncation limit.
 - `--language` selects the output language; without it, follow the packet and default to Japanese. Repair inherits that choice. `--profile path.md` adds request-specific style preferences; no sibling style skill is automatically inserted.
 
