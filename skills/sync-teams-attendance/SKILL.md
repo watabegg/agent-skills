@@ -1,27 +1,51 @@
 ---
 name: sync-teams-attendance
-description: Synchronize the user's Teams attendance punches into the configured integrated Google Sheets workbook, preview missing intervals, or diagnose its attendance layout.
+description: Synchronize Teams attendance into the configured Google Sheets workbook, interpreting nonstandard attendance notes in context.
 ---
 
-Resolve `attendance_skill_dir` to the absolute directory containing this SKILL.md. Configuration is `~/.config/sync-teams-attendance/config.json` (mode 600); use `config.example.json` for its shape, never print real values.
+# Sync Teams Attendance
 
-Preview when the user asks to inspect; add `--apply` when attendance synchronization was authorized:
+- `attendance_skill_dir`: Absolute directory containing this `SKILL.md`.
+- Configuration: `~/.config/sync-teams-attendance/config.json` (mode `600`; layout shown in `config.example.json`). Never print actual configuration values.
 
-```sh
-node "$attendance_skill_dir/scripts/sync_teams_attendance.mjs" --json
-node "$attendance_skill_dir/scripts/sync_teams_attendance.mjs" --apply --json
-```
+## Execution
 
-Choose one command for the request. An authorized apply already inspects the workbook, pairs punches, checks anomalies, refreshes the sheet immediately before writing, excludes existing intervals, and verifies the read-back. Do not first launch separate inspect and dry-run sessions unless the user requested a preview or a previous failure needs diagnosis. Optional `--since YYYY-MM-DD` limits the work-date window; otherwise the script derives it from the sheet.
+Run according to user authorization:
 
-Stdout is one JSON result; progress goes to stderr. Report `changed`, date range and verification:
+- Inspection/preview: `node "$attendance_skill_dir/scripts/sync_teams_attendance.mjs" --json`
+- Authorized sync (default single pass): `node "$attendance_skill_dir/scripts/sync_teams_attendance.mjs" --apply --json`
 
-- `completed`/exit 0: preview, already synchronized, or verified append. A preview has `reason: dry_run` and does not update the sheet.
-- `needs_input`/exit 2: punch-order anomaly. Use `anomalies` and the target dates to explain what remains unresolved; do not invent missing punches.
-- `failed`/exit 1: inspect the error. `reason: write_unverified` and `changed: null` mean a partial write may exist; inspect the live sheet before retrying.
+A single `--apply` run inspects Teams, pairs punches, refreshes the sheet, excludes existing intervals, and verifies writes. Do not run a redundant preview first.
 
-The script selects the configured Microsoft account when an account picker appears, and may request a verification email and read its code from Gmail. It does not select a different account or send Teams messages or mail. Never report verification codes or private chat content.
+- `--since YYYY-MM-DD` is optional; when omitted, the script derives it from the sheet (latest recorded date minus overlap days).
+- When an older correction falls outside the default window, expand `--since` to the affected work date rather than shifting the correction date to fit.
+- `--help` and `--self-test` run offline.
 
-The configured contract is `integrated-attendance-v1`: row 1, A=`日付`, B=`出勤`, C=`退勤`, D=`労働時間`. Only missing date/start/end values may be appended to A:C of `勤怠明細`. The workbook owns formulas, rates, monthly totals, invoice, month selector and history. Do not paste whole rows or repair the workbook during routine sync. Layout/pairing failures need diagnosis before any write.
+## Exit Statuses
 
-Read [maintenance.md](references/maintenance.md) only when changing or troubleshooting the script or workbook. `--help` and `--self-test` are offline. For a requested invoice/PDF/Gmail draft after successful synchronization, use `prepare-invoice-email`; synchronization alone does not authorize that extra work.
+- `exit 0` (`completed`): `reason` is `dry_run`, `already_synced`, or `applied`. Report `changed`, date range, and verification. Never describe `dry_run` as a write.
+- `exit 2` (`needs_review`): Not user-blocked. Read `reviewPath` privately, follow `references/attendance-review.md`, interpret messages, and continue autonomously with `--decisions`.
+- Match original authorization when resuming with `--decisions`: include `--apply` only when sync was authorized; omit it for preview.
+- `exit 2` (`needs_input` — `ambiguous_attendance` or `existing_interval_conflict`): Examine evidence first; ask narrowly only if ambiguity or conflict genuinely remains.
+- Never invent missing punches. A `trailing_open` punch is nonblocking and is not a completed interval.
+- `exit 1` (`failed`): On `write_unverified` (`changed: null`), a partial write may have occurred; inspect the live sheet before retrying.
+
+## Runtime Boundaries
+
+- Authenticate only with the configured Microsoft account; you may request a verification email and read the Gmail verification code.
+- Never send Teams messages or emails.
+- Never include raw private chat or verification codes in the final response. Summarizing interpreted dates, times, and impact is permitted.
+
+## Workbook Contract (`integrated-attendance-v1`)
+
+- Sheet `勤怠明細`, row 1 headers: `A` `日付`, `B` `出勤`, `C` `退勤`, `D` `労働時間`.
+- Routine sync writes missing `A:C` only. The workbook owns `D` formulas, rates, summaries, invoices, and month selection/history.
+- Never paste rows or repair the workbook.
+- A conflicting existing interval is not missing data: never append a corrected duplicate or silently edit old rows.
+- Targeted corrections to existing rows require separate explicit authorization; normal sync does not grant overwrite permission.
+
+## Additional References
+
+- Read [references/maintenance.md](references/maintenance.md) only when modifying or troubleshooting the skill.
+- Follow [references/attendance-review.md](references/attendance-review.md) only when resolving `needs_review`.
+- Use `prepare-invoice-email` only if invoice, PDF, or Gmail draft work is also requested; attendance sync does not imply authorization for it.

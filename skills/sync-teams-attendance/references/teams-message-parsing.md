@@ -16,7 +16,7 @@ Remove struck-through DOM nodes before extracting text. Classification then foll
 1. Match the complete normalized text to one configured phrase.
 2. Remove tilde-delimited superseded text and match the remainder.
 3. If styling and delimiters were lost, segment the entire normalized text into configured phrases and use the last phrase only when at least two phrases consume the whole text.
-4. Otherwise classify the message as unrelated.
+4. Otherwise leave the message unclassified and route it to [agent review](attendance-review.md). A nonmatching phrase is not evidence that the message is unrelated to attendance.
 
 The full-consumption rule prevents ordinary prose containing a punch phrase from becoming attendance data. Do not use substring matching.
 

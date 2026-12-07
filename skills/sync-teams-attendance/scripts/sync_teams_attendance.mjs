@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -33,6 +34,7 @@ Options:
   --since <date>     Earliest local work date to consider (YYYY-MM-DD).
   --inspect-sheet    Validate the integrated workbook contract and inspect the append row.
   --apply            Append verified missing intervals. The default is a dry run.
+  --decisions <path> Apply agent interpretations tied to a collected review snapshot.
   --headed           Run Chrome with a visible window when DISPLAY is available.
   --timeout-ms <n>   Navigation/authentication timeout. Default: 180000.
   --json             Emit one result object on stdout; progress goes to stderr.
@@ -50,6 +52,10 @@ function parseArgs(argv) {
     else if (arg === '--since') args.since = argv[++i];
     else if (arg === '--inspect-sheet') args.inspectSheet = true;
     else if (arg === '--apply') args.apply = true;
+    else if (arg === '--decisions') {
+      args.decisions = argv[++i];
+      if (!args.decisions || args.decisions.startsWith('--')) throw new Error('--decisions requires a JSON file path');
+    }
     else if (arg === '--headed') args.headed = true;
     else if (arg === '--timeout-ms') args.timeoutMs = Number(argv[++i]);
     else if (arg === '--self-test') args.selfTest = true;
@@ -59,6 +65,7 @@ function parseArgs(argv) {
   if (!Number.isFinite(args.timeoutMs) || args.timeoutMs < 1000) throw new Error('--timeout-ms must be at least 1000');
   if (args.since && !/^\d{4}-\d{2}-\d{2}$/.test(args.since)) throw new Error('--since must use YYYY-MM-DD');
   if (args.apply && args.inspectSheet) throw new Error('--apply and --inspect-sheet cannot be combined');
+  if (args.decisions && args.inspectSheet) throw new Error('--decisions and --inspect-sheet cannot be combined');
   return args;
 }
 
@@ -340,12 +347,36 @@ function parseSheetTime(value) {
   return `${String(Number(match[1])).padStart(2, '0')}:${match[2]}`;
 }
 
-function formatMonthDay(month, day) {
-  return `${month}/${day}`;
-}
-
 function intervalKey(date, start, end) {
   return `${date}|${start}|${end}`;
+}
+
+function sheetDateIdentity(date, current = localParts(new Date())) {
+  const year = date.year || resolveYear(date.month, current);
+  return `${year}-${String(date.month).padStart(2, '0')}-${String(date.day).padStart(2, '0')}`;
+}
+
+function intervalIdentityKey(interval) {
+  const date = interval.isoDate || sheetDateIdentity(parseSheetDate(interval.date));
+  return intervalKey(date, interval.start, interval.end);
+}
+
+function missingIntervals(model, intervals) {
+  return intervals.filter((interval) => !model.existingKeys.has(intervalIdentityKey(interval)));
+}
+
+function unverifiedIntervals(rows, model, intervals) {
+  return intervals.filter((interval, index) => {
+    const row = rows[model.appendRow - 1 + index] || [];
+    const date = parseSheetDate(row[model.columns.date]);
+    const expected = parseSheetDate(interval.isoDate || interval.date);
+    // A yearless read-back inherits the date of the interval written at this row,
+    // not the year of an unrelated existing row with the same month and day.
+    return !date || date.month !== expected.month || date.day !== expected.day
+      || (date.year && sheetDateIdentity(date) !== sheetDateIdentity(expected))
+      || parseSheetTime(row[model.columns.start]) !== interval.start
+      || parseSheetTime(row[model.columns.end]) !== interval.end;
+  });
 }
 
 function inferSheetModel(rows, aliases) {
@@ -370,6 +401,7 @@ function inferSheetModel(rows, aliases) {
   let lastDataIndex = header.rowIndex;
   const existingKeys = new Set();
   const datedRows = [];
+  const current = localParts(new Date());
   for (let rowIndex = header.rowIndex + 1; rowIndex < rows.length; rowIndex += 1) {
     const dateRaw = rows[rowIndex]?.[header.columns.date] || '';
     const startRaw = rows[rowIndex]?.[header.columns.start] || '';
@@ -379,9 +411,9 @@ function inferSheetModel(rows, aliases) {
     const start = parseSheetTime(startRaw);
     const end = parseSheetTime(endRaw);
     if (date && start && end) {
-      const monthDay = formatMonthDay(date.month, date.day);
-      existingKeys.add(intervalKey(monthDay, start, end));
-      datedRows.push({ ...date, rowIndex });
+      const isoDate = sheetDateIdentity(date, current);
+      existingKeys.add(intervalKey(isoDate, start, end));
+      datedRows.push({ ...date, isoDate, rowIndex });
     }
   }
   return {
@@ -498,10 +530,97 @@ function classifyMessage(text, messages) {
   return sequence && sequence.length > 1 ? sequence.at(-1).kind : null;
 }
 
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+function reviewSnapshot(events, config, since) {
+  const cutoff = `${subtractDays(since, 1)}T00:00:00+09:00`;
+  const messages = events
+    .filter((event) => normalizeText(event.author) === normalizeText(config.teams.authorDisplayName)
+      && new Date(event.datetime) >= new Date(cutoff))
+    .map((event) => ({
+      id: event.messageId || digest([event.datetime, normalizeText(event.author)]),
+      datetime: new Date(event.datetime).toISOString(),
+      localDate: localParts(event.datetime).date,
+      localTime: localParts(event.datetime).time,
+      text: event.text,
+      kind: classifyMessage(event.text, config.teams.messages),
+    }))
+    .sort((a, b) => a.datetime.localeCompare(b.datetime) || a.id.localeCompare(b.id));
+  if (new Set(messages.map((message) => message.id)).size !== messages.length) {
+    throw new Error('Duplicate source message IDs in review snapshot');
+  }
+  // Bind interpretations to this account/chat/workbook without exporting configuration.
+  const scope = [config.spreadsheet.url, config.teams.tenantId, config.teams.chatName, config.teams.authorDisplayName];
+  return { version: 1, since, timezone: 'Asia/Tokyo',
+    snapshotHash: digest([scope, since, messages]), messages,
+    requiredIds: messages.filter((message) => !message.kind).map((message) => message.id) };
+}
+
+function writeReview(snapshot, model, anomalies = [], conflicts = []) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'teams-attendance-review.'));
+  fs.chmodSync(directory, 0o700);
+  const reviewPath = path.join(directory, 'review.json');
+  const dates = new Set(snapshot.messages.map((message) => localParts(message.datetime).date));
+  fs.writeFileSync(reviewPath, `${JSON.stringify({ ...snapshot, anomalies, conflicts,
+    existingIntervals: [...model.existingKeys].filter((key) => dates.has(key.split('|')[0])) }, null, 2)}\n`, { mode: 0o600 });
+  return reviewPath;
+}
+
+function interpretReview(snapshot, document, config) {
+  if (document.version !== 1 || document.since !== snapshot.since || document.snapshotHash !== snapshot.snapshotHash) {
+    return { status: 'needs_review', reason: 'review_snapshot_changed' };
+  }
+  if (!Array.isArray(document.decisions)) throw new Error('decisions must be an array');
+  const byId = new Map(snapshot.messages.map((message) => [message.id, message]));
+  const decisions = new Map();
+  for (const decision of document.decisions) {
+    if (!byId.has(decision.messageId) || decisions.has(decision.messageId)) throw new Error('Unknown or duplicate decision messageId');
+    if (typeof decision.reason !== 'string' || !decision.reason.trim()) throw new Error('Every interpretation requires an evidence-based reason');
+    if (!['ignore', 'replace', 'unresolved'].includes(decision.action)) throw new Error('Invalid decision action');
+    if (decision.action === 'replace') {
+      if (!Array.isArray(decision.punches) || !decision.punches.length) throw new Error('replace requires at least one punch');
+      for (const punch of decision.punches) {
+        if (!['start', 'pause', 'resume', 'end'].includes(punch.kind)
+          || typeof punch.datetime !== 'string'
+          || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|\+09:00)$/.test(punch.datetime)
+          || !Number.isFinite(new Date(punch.datetime).valueOf())) throw new Error('Invalid interpreted punch kind or timestamp');
+        const local = localParts(punch.datetime);
+        const latestDate = localParts(new Date()).date;
+        if (local.date < subtractDays(snapshot.since, 1) || local.date > latestDate || new Date(punch.datetime) > new Date()) {
+          throw new Error('Interpreted punch is outside the sync window; rerun with an earlier --since when needed');
+        }
+        // Reject normalized impossible dates (e.g. February 30) rather than silently shifting them.
+        const utc = new Date(punch.datetime).toISOString();
+        const normalized = punch.datetime.endsWith('Z') ? utc : `${local.date}T${local.time}:${utc.slice(17, 19)}`;
+        if (normalized.slice(0, 19) !== punch.datetime.slice(0, 19)) throw new Error('Invalid calendar date in interpreted punch');
+      }
+    } else if (decision.punches?.length) throw new Error('Only replace may supply punches');
+    decisions.set(decision.messageId, decision);
+  }
+  const missing = snapshot.requiredIds.filter((id) => !decisions.has(id));
+  if (missing.length) return { status: 'needs_review', reason: 'incomplete_review', unresolvedIds: missing };
+  const unresolvedIds = [...decisions.values()].filter((decision) => decision.action === 'unresolved').map((decision) => decision.messageId);
+  if (unresolvedIds.length) return { status: 'needs_input', reason: 'ambiguous_attendance', unresolvedIds };
+  const events = snapshot.messages.flatMap((message) => {
+    const decision = decisions.get(message.id);
+    const punches = decision ? decision.action === 'ignore' ? [] : decision.punches
+      : message.kind ? [{ kind: message.kind, datetime: message.datetime }] : [];
+    return punches.map((punch) => ({ datetime: punch.datetime, resolvedKind: punch.kind,
+      author: config.teams.authorDisplayName, text: message.text }));
+  });
+  return { status: 'completed', events };
+}
+
+function existingIntervalConflicts(model, intervals, since) {
+  const proposed = new Set(intervals.map(intervalIdentityKey));
+  // A correction to an already-written interval must not become a second, overlapping row.
+  return [...model.existingKeys].filter((key) => key.split('|')[0] >= since && !proposed.has(key));
+}
+
 function buildIntervals(events, config, sinceDate) {
   const relevant = events
     .filter((event) => normalizeText(event.author) === normalizeText(config.teams.authorDisplayName))
-    .map((event) => ({ ...event, kind: classifyMessage(event.text, config.teams.messages) }))
+    .map((event) => ({ ...event, kind: event.resolvedKind || classifyMessage(event.text, config.teams.messages) }))
     .filter((event) => event.kind)
     .sort((a, b) => new Date(a.datetime) - new Date(b.datetime));
   const intervals = [];
@@ -1142,7 +1261,7 @@ function runSelfTest() {
     appendRow: 4,
     existingIntervals: 1,
   });
-  assert(model.existingKeys.has('7/20|09:00|18:00'));
+  assert(model.existingKeys.has(intervalKey(sheetDateIdentity({ year: null, month: 7, day: 20 }), '09:00', '18:00')));
   const contractConfig = {
     spreadsheet: {
       layoutContract: INTEGRATED_LAYOUT_CONTRACT,
@@ -1163,6 +1282,7 @@ function runSelfTest() {
     /does not match integrated-attendance-v1/,
   );
   const config = {
+    spreadsheet: { url: 'https://docs.google.com/spreadsheets/d/example/edit#gid=17' },
     teams: {
       authorDisplayName: 'Example User',
       messages: { start: ['開始します'], pause: ['中断します'], resume: ['再開します'], end: ['終了します'] },
@@ -1196,6 +1316,124 @@ function runSelfTest() {
     { date: '7/22', start: '09:00', end: '18:00' },
   ]);
   assert.equal(editedPair.anomalies.length, 0);
+  // A missed break can hide inside an otherwise valid start/end pair. It must
+  // still request semantic review rather than silently counting the whole span.
+  const reviewEvents = [
+    { messageId: 'start', datetime: '2026-07-22T00:00:00Z', author: 'Example User', text: '開始します' },
+    { messageId: 'note', datetime: '2026-07-22T05:00:00Z', author: 'Example User', text: '昼休みの連絡忘れました。12時から13時まで休んでいました' },
+    { messageId: 'end', datetime: '2026-07-22T09:00:00Z', author: 'Example User', text: '終了します' },
+    { messageId: 'ack', datetime: '2026-07-22T09:01:00Z', author: 'Example User', text: 'ありがとうございます' },
+    { messageId: 'other', datetime: '2026-07-22T09:02:00Z', author: '他の人', text: '昨日は11時に終了しました' },
+  ];
+  const snapshot = reviewSnapshot(reviewEvents, config, '2026-07-22');
+  assert.deepEqual(snapshot.requiredIds, ['note', 'ack']);
+  assert.equal(snapshot.messages.length, 4); // No other person's attendance enters a review.
+  assert.equal(buildIntervals(reviewEvents, config, snapshot.since).anomalies.length, 0);
+  const document = { version: 1, since: snapshot.since, snapshotHash: snapshot.snapshotHash, decisions: [
+    { messageId: 'note', action: 'replace', reason: 'The author explicitly specifies both break boundaries.', punches: [
+      { kind: 'pause', datetime: '2026-07-22T12:00:00+09:00' },
+      { kind: 'resume', datetime: '2026-07-22T13:00:00+09:00' },
+    ] },
+    { messageId: 'ack', action: 'ignore', reason: 'Acknowledgment without a work-time claim.' },
+  ] };
+  const interpreted = interpretReview(snapshot, document, config);
+  assert.equal(interpreted.status, 'completed');
+  const reviewedPair = buildIntervals(interpreted.events, config, snapshot.since);
+  assert.deepEqual(reviewedPair.intervals.map(({ start, end }) => [start, end]), [['09:00', '12:00'], ['13:00', '18:00']]);
+  assert.equal(reviewedPair.anomalies.length, 0);
+  assert.equal(interpretReview(snapshot, { ...document, decisions: [] }, config).reason, 'incomplete_review');
+  assert.equal(interpretReview(snapshot, { ...document, decisions: [
+    { messageId: 'note', action: 'unresolved', reason: 'The date cannot be determined.' }, document.decisions[1],
+  ] }, config).reason, 'ambiguous_attendance');
+  const changedSnapshot = reviewSnapshot(reviewEvents.map((event) => event.messageId === 'note'
+    ? { ...event, text: '休憩時刻を訂正しました' } : event), config, snapshot.since);
+  assert.equal(interpretReview(changedSnapshot, document, config).reason, 'review_snapshot_changed');
+  assert.equal(interpretReview(reviewSnapshot([...reviewEvents,
+    { messageId: 'new', datetime: '2026-07-22T10:00:00Z', author: 'Example User', text: '開始します' },
+  ], config, snapshot.since), document, config).reason, 'review_snapshot_changed');
+  assert.equal(interpretReview(reviewSnapshot(reviewEvents, { ...config,
+    teams: { ...config.teams, chatName: 'Different chat' } }, snapshot.since), document, config).reason, 'review_snapshot_changed');
+  const badPunch = (punch) => ({ ...document, decisions: [
+    { ...document.decisions[0], punches: [punch] }, document.decisions[1],
+  ] });
+  assert.throws(() => interpretReview(snapshot, badPunch({ kind: 'pause', datetime: '12:00' }), config), /Invalid interpreted/);
+  assert.throws(() => interpretReview(snapshot, badPunch({ kind: 'pause', datetime: '2026-07-20T12:00:00+09:00' }), config), /outside/);
+  const februarySnapshot = reviewSnapshot(reviewEvents, config, '2026-02-01');
+  assert.throws(() => interpretReview(februarySnapshot, { ...document, since: februarySnapshot.since,
+    snapshotHash: februarySnapshot.snapshotHash, decisions: [
+      { ...document.decisions[0], punches: [{ kind: 'pause', datetime: '2026-02-30T12:00:00+09:00' }] }, document.decisions[1],
+    ] }, config), /Invalid calendar date/);
+  assert.throws(() => interpretReview(snapshot, { ...document, decisions: [...document.decisions, document.decisions[0]] }, config), /duplicate/);
+  assert.throws(() => interpretReview(snapshot, { ...document, decisions: [
+    { ...document.decisions[0], reason: '' }, document.decisions[1],
+  ] }, config), /reason/);
+  // A later correction may also replace a conventional punch, citing its note.
+  const endCorrection = interpretReview(snapshot, { ...document, decisions: [...document.decisions,
+    { messageId: 'end', action: 'replace', reason: 'The later source note corrects this end.',
+      punches: [{ kind: 'end', datetime: '2026-07-22T17:30:00+09:00' }] },
+  ] }, config);
+  assert.equal(buildIntervals(endCorrection.events, config, snapshot.since).intervals.at(-1).end, '17:30');
+  const overnightSnapshot = reviewSnapshot([
+    { messageId: 'overnight', datetime: '2026-07-22T16:00:00Z', author: 'Example User',
+      text: '昨日21:30から作業して、0:10に終えています' },
+  ], config, '2026-07-22');
+  const overnight = interpretReview(overnightSnapshot, { version: 1, since: overnightSnapshot.since,
+    snapshotHash: overnightSnapshot.snapshotHash, decisions: [
+      { messageId: 'overnight', action: 'replace', reason: 'The note explicitly gives start and end across midnight.', punches: [
+        { kind: 'start', datetime: '2026-07-22T21:30:00+09:00' },
+        { kind: 'end', datetime: '2026-07-23T00:10:00+09:00' },
+      ] },
+    ] }, config);
+  assert.deepEqual(buildIntervals(overnight.events, config, overnightSnapshot.since).intervals.map(({ date, start, end }) =>
+    ({ date, start, end })), [{ date: '7/22', start: '21:30', end: '00:10' }]);
+  const oldModel = workbookModel([
+    ['日付', '出勤', '退勤', '労働時間'], ['2026/7/22', '09:00', '18:00', '9:00'],
+  ], contractConfig);
+  assert.deepEqual(existingIntervalConflicts(oldModel, reviewedPair.intervals, snapshot.since), ['2026-07-22|09:00|18:00']);
+  const syncedModel = workbookModel([
+    ['日付', '出勤', '退勤', '労働時間'], ['2026/7/22', '09:00', '12:00', '3:00'], ['2026/7/22', '13:00', '18:00', '5:00'],
+  ], contractConfig);
+  assert.deepEqual(existingIntervalConflicts(syncedModel, reviewedPair.intervals, snapshot.since), []);
+  const multiYearModel = workbookModel([
+    ['日付', '出勤', '退勤', '労働時間'],
+    ['2025/7/22', '10:00', '18:00', '8:00'],
+    ['2026/7/22', '09:00', '18:00', '9:00'],
+    ['2025/7/22', '09:00', '18:00', '9:00'],
+  ], contractConfig);
+  assert.deepEqual(multiYearModel.datedRows.map(({ isoDate }) => isoDate), ['2025-07-22', '2026-07-22', '2025-07-22']);
+  assert.equal(multiYearModel.existingKeys.size, 3);
+  assert.deepEqual(existingIntervalConflicts(multiYearModel, editedPair.intervals, '2026-07-01'), []);
+  assert.deepEqual(existingIntervalConflicts(multiYearModel, reviewedPair.intervals, '2026-07-01'), ['2026-07-22|09:00|18:00']);
+  assert.deepEqual(missingIntervals(multiYearModel, editedPair.intervals), []);
+  const priorYearOnly = workbookModel([
+    ['日付', '出勤', '退勤', '労働時間'], ['2025/7/22', '09:00', '18:00', '9:00'],
+  ], contractConfig);
+  assert.deepEqual(missingIntervals(priorYearOnly, editedPair.intervals), editedPair.intervals);
+  const appendedRows = [
+    ['日付', '出勤', '退勤', '労働時間'], ['2025/7/22', '09:00', '18:00', '9:00'],
+    ['7/22', '9:00', '18:00', '9:00'],
+  ];
+  assert.deepEqual(unverifiedIntervals(appendedRows, priorYearOnly, editedPair.intervals), []);
+  assert.deepEqual(unverifiedIntervals(appendedRows.slice(0, 2), priorYearOnly, editedPair.intervals), editedPair.intervals);
+  assert.deepEqual(unverifiedIntervals([
+    ...appendedRows.slice(0, 2), ['2025/7/22', '09:00', '18:00', '9:00'],
+  ], priorYearOnly, editedPair.intervals), editedPair.intervals);
+  assert.deepEqual(unverifiedIntervals([
+    ...appendedRows.slice(0, 2), ['2026/7/22', '09:00', '18:00', '9:00'],
+  ], priorYearOnly, editedPair.intervals), []);
+  assert.deepEqual(unverifiedIntervals([
+    ...appendedRows.slice(0, 2), ['7/22', '10:00', '18:00', '8:00'],
+  ], priorYearOnly, editedPair.intervals), editedPair.intervals);
+  // Proposed intervals from another year cannot conceal a current-year conflict.
+  const priorYearIntervals = editedPair.intervals.map((interval) => ({ ...interval, isoDate: '2025-07-22' }));
+  assert.deepEqual(existingIntervalConflicts(multiYearModel, priorYearIntervals, '2026-07-01'), ['2026-07-22|09:00|18:00']);
+  const reviewPath = writeReview(snapshot, multiYearModel, [], ['2026-07-22|09:00|18:00']);
+  try {
+    assert.equal(fs.statSync(reviewPath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(path.dirname(reviewPath)).mode & 0o777, 0o700);
+    assert.deepEqual(JSON.parse(fs.readFileSync(reviewPath, 'utf8')).requiredIds, snapshot.requiredIds);
+    assert.deepEqual(JSON.parse(fs.readFileSync(reviewPath, 'utf8')).existingIntervals, ['2026-07-22|09:00|18:00']);
+  } finally { fs.rmSync(path.dirname(reviewPath), { recursive: true, force: true }); }
   assert.equal(deriveSince({ datedRows: [{ year: 2026, month: 7, day: 20 }], existingKeys: new Set() }, { sync: { overlapDays: 2, defaultLookbackDays: 31 }, timezone: 'Asia/Tokyo' }, null), '2026-07-18');
   assert.equal(sheetExportUrl('https://docs.google.com/spreadsheets/d/abc/edit?gid=17#gid=17'), 'https://docs.google.com/spreadsheets/d/abc/export?format=csv&gid=17');
   assert.equal(isMicrosoftCodePrompt({
@@ -1251,6 +1489,13 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) { usage(); return; }
   if (args.selfTest) { runSelfTest(); return; }
+  const decisions = args.decisions ? JSON.parse(fs.readFileSync(args.decisions, 'utf8')) : null;
+  if (args.decisions && (!decisions || typeof decisions !== 'object' || Array.isArray(decisions))) {
+    throw new Error('Decision file must contain a JSON object');
+  }
+  if (decisions && (!/^\d{4}-\d{2}-\d{2}$/.test(decisions.since || '') || (args.since && args.since !== decisions.since))) {
+    throw new Error('Decision file must specify the original since date, matching --since when provided');
+  }
   const config = readConfig(args.config);
   const browser = await launchChrome(config, args.headed);
   let cdp;
@@ -1260,33 +1505,60 @@ async function main() {
     console.log(`SHEET ${JSON.stringify(printableModel(model))}`);
     if (args.inspectSheet) return {status: 'completed', reason: 'sheet_inspected', changed: 0, artifacts: [], sheet: printableModel(model)};
 
-    const since = deriveSince(model, config, args.since);
+    const since = deriveSince(model, config, args.since || decisions?.since);
     console.log(`WINDOW since=${since} timezone=${config.sync.timezone}`);
     await openTeamsChat(cdp, browser, config, args.timeoutMs);
-    const events = await scrapeTeamsEvents(cdp, subtractDays(since, 1), args.timeoutMs);
+    let events = await scrapeTeamsEvents(cdp, subtractDays(since, 1), args.timeoutMs);
+    const snapshot = reviewSnapshot(events, config, since);
+    if (decisions) {
+      const interpreted = interpretReview(snapshot, decisions, config);
+      if (interpreted.status !== 'completed') {
+        const reviewPath = writeReview(snapshot, model);
+        process.exitCode = 2;
+        return { ...interpreted, changed: 0, since, reviewPath, artifacts: [reviewPath] };
+      }
+      events = interpreted.events;
+    }
     const paired = buildIntervals(events, config, since);
     const blockers = paired.anomalies.filter((anomaly) => anomaly.type !== 'trailing_open' && anomaly.date >= since);
-    const missing = paired.intervals.filter((interval) => !model.existingKeys.has(intervalKey(interval.date, interval.start, interval.end)));
+    const conflicts = existingIntervalConflicts(model, paired.intervals, since);
+    const missing = missingIntervals(model, paired.intervals);
     console.log(`RESULT matched_events=${paired.relevant.length} closed_intervals=${paired.intervals.length} missing=${missing.length} anomalies=${paired.anomalies.length}`);
     for (const interval of missing) console.log(`PROPOSE ${interval.date} ${interval.start}-${interval.end}`);
     for (const anomaly of paired.anomalies) console.log(`ANOMALY ${anomaly.type} ${anomaly.date} ${anomaly.time}`);
-    const result = {status: blockers.length ? 'needs_input' : 'completed',
-      reason: blockers.length ? 'punch_order_anomaly' : args.apply ? 'already_synced' : 'dry_run',
+    if ((!decisions && snapshot.requiredIds.length) || blockers.length || conflicts.length) {
+      const reviewPath = writeReview(snapshot, model, paired.anomalies, conflicts);
+      process.exitCode = 2;
+      const conflictAfterReview = decisions && conflicts.length && !blockers.length;
+      return { status: conflictAfterReview ? 'needs_input' : 'needs_review',
+        reason: conflictAfterReview ? 'existing_interval_conflict' : 'attendance_review_required',
+        changed: 0, since, reviewPath, artifacts: [reviewPath],
+        reviewCount: snapshot.requiredIds.length, anomalies: paired.anomalies, conflicts };
+    }
+    const result = {status: 'completed',
+      reason: args.apply ? 'already_synced' : 'dry_run',
       changed: 0, artifacts: [], since, proposed: missing.map(({date, start, end, isoDate}) => ({date, start, end, isoDate})),
       anomalies: paired.anomalies.map(({type, date, time}) => ({type, date, time}))};
-    if (blockers.length) { process.exitCode = 2; return result; }
     if (!args.apply) { console.log('DRY_RUN no spreadsheet changes were made'); return result; }
     if (!missing.length) { console.log('APPLY no missing intervals'); return result; }
 
     await navigate(cdp, config.spreadsheet.url);
     await sleep(3000);
     const freshModel = workbookModel(parseCsv(await fetchSheetCsv(cdp, config)), config);
-    const stillMissing = missing.filter((interval) => !freshModel.existingKeys.has(intervalKey(interval.date, interval.start, interval.end)));
+    const freshConflicts = existingIntervalConflicts(freshModel, paired.intervals, since);
+    if (freshConflicts.length) {
+      const reviewPath = writeReview(snapshot, freshModel, paired.anomalies, freshConflicts);
+      process.exitCode = 2;
+      return { status: 'needs_input', reason: 'existing_interval_conflict', changed: 0,
+        since, conflicts: freshConflicts, reviewPath, artifacts: [reviewPath] };
+    }
+    const stillMissing = missingIntervals(freshModel, missing);
     if (!stillMissing.length) { console.log('APPLY no missing intervals after pre-write refresh'); return result; }
     writeAttempted = true;
     await applyIntervals(cdp, config, freshModel, stillMissing);
-    const verifiedModel = workbookModel(parseCsv(await fetchSheetCsv(cdp, config)), config);
-    const unverified = stillMissing.filter((interval) => !verifiedModel.existingKeys.has(intervalKey(interval.date, interval.start, interval.end)));
+    const verifiedRows = parseCsv(await fetchSheetCsv(cdp, config));
+    workbookModel(verifiedRows, config);
+    const unverified = unverifiedIntervals(verifiedRows, freshModel, stillMissing);
     if (unverified.length) throw new Error(`Post-write verification failed for ${unverified.length} intervals; do not retry blindly`);
     console.log(`APPLIED count=${stillMissing.length} verified=true first=${stillMissing[0].isoDate} last=${stillMissing.at(-1).isoDate}`);
     return {...result, reason: 'applied', changed: stillMissing.length, verified: true, first: stillMissing[0].isoDate, last: stillMissing.at(-1).isoDate};
