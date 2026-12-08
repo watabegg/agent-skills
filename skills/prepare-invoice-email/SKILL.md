@@ -25,6 +25,6 @@ This rechecks the PDF, creates/resumes a matching draft and normalizes recipient
 
 Exit 0 / `completed` / `draft_verified` means a draft was verified, with `sent: false`. Exit 1 / `failed` identifies the failing step and log. If `changed` is null, inspect the sheet or draft before retrying; do not assume the operation rolled back. Never click Send.
 
-Keep one primary To from the previous invoice mail, the remaining prior To/CC recipients in CC, and BCC empty. The existing script rejects unexpected recipients. Preserve workbook formulas, rates, history and layout; do not use a fallback worksheet when the invoice cannot be identified. Keep PDFs, mail content, recipient data and browser state outside this public repository.
+Use an applicable private `invoice.recipientRules` schedule first; otherwise keep one primary To from the previous invoice mail and the remaining prior To/CC recipients in CC. Rules are selected by the invoice's billing month, not the date the command runs. BCC stays empty. See [gmail-draft-policy.md](references/gmail-draft-policy.md) when changing the schedule. The script rejects unexpected draft recipients. Preserve workbook formulas, rates, history and layout; do not use a fallback worksheet when the invoice cannot be identified. Keep PDFs, mail content, recipient data and browser state outside this public repository.
 
 For repair or lower-level recipient inspection, read [maintenance.md](references/maintenance.md). Routine operation only needs the two commands and their artifacts.

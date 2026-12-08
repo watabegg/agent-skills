@@ -8,6 +8,10 @@ Do not print extracted addresses or body text. Script output reports counts and 
 
 ## Recipient plan
 
+The private shared configuration may contain `invoice.recipientRules`, an array of `{fromBillingMonth: "YYYY-MM", to: "billing@example.com", cc: ["reviewer@example.com"], salutation: "Accounts payable", signature: "Sender name"}`. `to` is one address; `cc` is an explicit complete list. Salutation and signature are optional. Never store real addresses in this repository or print the configuration.
+
+Select the rule with the latest `fromBillingMonth` not later than the requested invoice billing month. Both draft creation and recipient normalization use the same rule. Before the first rule, or without rules, infer recipients from the prior sent invoice as below. A scheduled rule supplies the complete To/CC plan and keeps BCC empty; it does not combine obsolete recipients from old mail. With a rule, build the body from the target-period invoice text plus its configured salutation/signature, avoiding a departed contact's greeting or an acknowledgment reply from the old thread. The prior invoice still supplies subject style.
+
 Read the expanded message-detail rows, not arbitrary addresses visible in the thread body.
 
 - `To`: keep the first external prior To recipient as the sole primary recipient.

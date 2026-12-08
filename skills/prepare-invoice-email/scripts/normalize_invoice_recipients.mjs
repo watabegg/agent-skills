@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { invoiceRecipientOverride } from './invoice_recipient_rules.mjs';
 
 const argv = process.argv.slice(2);
 const argValue = (name) => argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined;
@@ -501,7 +502,7 @@ if (selfTest) {
   let cdp;
   try {
     cdp = await connectPage(browser);
-    const recipientPlan = await readPriorTo(cdp, config);
+    const recipientPlan = invoiceRecipientOverride(config, month) || await readPriorTo(cdp, config);
     await updateDraft(cdp, config, recipientPlan);
   } finally {
     cdp?.close();

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { invoiceRecipientOverride, scheduledInvoiceBody } from './invoice_recipient_rules.mjs';
 
 const CONFIG_PATH = path.join(os.homedir(), '.config', 'sync-teams-attendance', 'config.json');
 const CHROME_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
@@ -361,6 +362,7 @@ async function gmailSearch(cdp, config, query) {
   await sleep(3500);
 }
 async function readPreviousInvoiceMail(cdp, config) {
+  const override = invoiceRecipientOverride(config, month);
   await gmailSearch(cdp, config, 'in:sent has:attachment filename:pdf 請求書');
   const clicked = await evaluate(cdp, `(() => {
     const visible = (e) => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
@@ -394,12 +396,12 @@ async function readPreviousInvoiceMail(cdp, config) {
     return { subject, toEmails, body };
   })()`);
   const own = String(config.accounts.googleEmail).toLowerCase();
-  const recipient = message.toEmails.find((email) => email.toLowerCase() !== own && !/no-?reply/i.test(email));
+  const recipient = override?.primary || message.toEmails.find((email) => email.toLowerCase() !== own && !/no-?reply/i.test(email));
   if (!recipient) throw new Error('Previous invoice recipient could not be inferred safely');
   return {
     recipient,
     subject: replacePeriod(message.subject, month) || defaultSubject(month),
-    body: replacePeriod(message.body, month) || defaultBody(month),
+    body: override ? scheduledInvoiceBody(override, defaultBody(month)) : replacePeriod(message.body, month) || defaultBody(month),
   };
 }
 async function setValue(cdp, selector, value) {
