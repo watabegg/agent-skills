@@ -81,15 +81,16 @@ class WriterTests(unittest.TestCase):
                 args = writer.make_parser().parse_args(base)
                 self.assertEqual((args.spec, args.repo, args.git_diff), (None, None, None))
                 self.assertEqual((args.excerpt, args.diff_paths, args.max_evidence_lines,
-                                  args.allow_prose_packet), ([], [], 400, False))
+                                  args.allow_prose_packet, args.final_deliverable), ([], [], 400, False, False))
                 args = writer.make_parser().parse_args(base + ["--spec", "spec.md", "--repo", "/tmp",
                     "--excerpt", "a.py:1-2", "--excerpt", "Makefile", "--git-diff", "WORKTREE",
                     "--diff-path", "a.py", "--diff-path", "Makefile", "--max-evidence-lines", "1000",
-                    "--allow-prose-packet"])
+                    "--allow-prose-packet", "--final-deliverable"])
                 self.assertEqual((args.spec, args.repo), (Path("spec.md"), Path("/tmp")))
                 self.assertEqual(args.excerpt, ["a.py:1-2", "Makefile"])
                 self.assertEqual(args.diff_paths, ["a.py", "Makefile"])
                 self.assertTrue(args.allow_prose_packet)
+                self.assertTrue(args.final_deliverable)
 
     def test_spec_extraction_ignores_fences_and_preserves_untagged_packet(self):
         for fence in ("```", "~~~~"):
@@ -186,6 +187,8 @@ class WriterTests(unittest.TestCase):
                 continue
             evidence, count = writer.read_excerpt(name + ":2-3", self.root, True, self.output, run)
             self.assertEqual((evidence, count), (f"--- {name}:2-3 ---\n2: two\n3: three", 2))
+            clamped, clamped_count = writer.read_excerpt(name + ":2-99", self.root, True, self.output, run)
+            self.assertEqual((clamped, clamped_count), (f"--- {name}:2-3 ---\n2: two\n3: three", 2))
         with patch.object(writer.Path, "cwd", return_value=self.root):
             args = writer.make_parser().parse_args(["draft", "--packet", str(self.packet),
                 "--out", str(self.output), "--excerpt", "source.py"])
@@ -215,7 +218,7 @@ class WriterTests(unittest.TestCase):
         empty.write_text(" \n")
         unreadable = self.root / "source.png"
         unreadable.write_text("not allowed")
-        for value in ("source.py:0-1", "source.py:2-1", "source.py:1-3", "source.py:1-x",
+        for value in ("source.py:0-1", "source.py:2-1", "source.py:3-4", "source.py:1-x",
                       "source.py:1", "missing.py", "directory.py", "credentials.json", "linked.py",
                       "binary.py", "nul.py", "empty.py", "source.png", str(self.output)):
             with self.subTest(value=value):
@@ -813,6 +816,102 @@ raise SystemExit(int(os.environ['QUOTA_EXIT']))
         for replacements in [[{"id": 1, "text": "wrong id"}], [{"id": True, "text": "boolean"}]]:
             with self.assertRaises(ValueError):
                 writer.decode_repair(json.dumps({"replacements": replacements, "needs_input": ""}), 1)
+
+    def test_codex_subcommand_and_proc_ancestry_detection(self):
+        for argv, expected in (
+            (["/usr/bin/codex", "exec", "prompt"], "exec"),
+            (["/usr/bin/codex", "-m", "gpt-6.1-sol", "-c", "", "exec", "-"], "exec"),
+            (["/usr/bin/codex-raw", "--search", "-C", "/tmp", "e", "prompt"], "e"),
+            (["/usr/bin/node", "/opt/codex/bin/codex.js", "-s", "workspace-write", "review"], "review"),
+            (["/usr/bin/codex", "-c", 'cli_auth_credentials_store="file"'], None),
+            (["/usr/bin/codex", "resume", "--last"], "resume"),
+            (["/usr/bin/codex", "あにょー返信考えて"], "あにょー返信考えて"),
+            (["/usr/bin/codex", "--", "exec"], None),
+            (["/bin/bash", "-c", "codex exec"], None),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(writer.codex_subcommand(argv), expected)
+
+        fake_proc = self.root / "proc"
+        def write_proc(pid, ppid, argv):
+            entry = fake_proc / str(pid)
+            entry.mkdir(parents=True, exist_ok=True)
+            (entry / "cmdline").write_bytes(b"\0".join(a.encode("utf-8") for a in argv) + b"\0")
+            (entry / "stat").write_text(f"{pid} (cmd (with) parens) S {ppid} 1 1 0\n", encoding="utf-8")
+
+        write_proc(400, 300, ["/bin/bash", "-c", "agent-write-ja"])
+        write_proc(300, 200, ["/opt/codex/bin/codex", "-m", "gpt-6.1-sol", "exec", "report"])
+        orig_path = writer.Path
+        def mapped_path(arg):
+            s = str(arg)
+            if s.startswith("/proc/"):
+                return orig_path(fake_proc / s[len("/proc/"):])
+            return orig_path(arg)
+        with patch.object(writer, "Path", side_effect=mapped_path):
+            self.assertEqual(writer.detect_subagent_caller(env={}, pid=400), "codex exec")
+            # A unittest runner between the outer codex exec and write_ja stops ancestry traversal.
+            write_proc(350, 300, ["/usr/bin/python3", "-m", "unittest", "discover"])
+            write_proc(400, 350, ["/bin/bash", "-c", "agent-write-ja"])
+            self.assertIsNone(writer.detect_subagent_caller(env={}, pid=400))
+
+    def test_subagent_rejection_and_final_deliverable_inheritance(self):
+        self.output.write_text("EXISTING")
+        env = dict(self.env, AGY_WRITER_SUBAGENT="1",
+                   TEST_RESPONSE=json.dumps({"status": "SUCCESS", "response": "開始\n外部キー列を追加する。\n末尾\n",
+                                             "conversation_id": "offline-fixture"}))
+        blocked = subprocess.run([sys.executable, str(SCRIPT), "draft", "--writer", str(self.fake),
+                                  "--packet", str(self.packet), "--out", str(self.output)],
+                                 env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(blocked.returncode, 1)
+        payload = json.loads(blocked.stdout)
+        self.assertEqual(payload["status"], "failed")
+        self.assertIn("--final-deliverable", payload["error"])
+        self.assertEqual(self.output.read_text(), "EXISTING")
+        self.assertFalse((self.root / "args.json").exists())
+
+        allowed = subprocess.run([sys.executable, str(SCRIPT), "draft", "--writer", str(self.fake),
+                                  "--packet", str(self.packet), "--out", str(self.output),
+                                  "--final-deliverable"],
+                                 env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(allowed.returncode, 0, allowed.stdout)
+        base = json.loads(allowed.stdout)
+        findings = self.finding_file()
+        repair_env = dict(env, TEST_RESPONSE=json.dumps({
+            "status": "SUCCESS",
+            "response": json.dumps({"replacements": [{"id": 0, "text": "保存方式は未定。"}], "needs_input": ""}),
+            "conversation_id": "offline-repair",
+        }))
+        repaired = subprocess.run([sys.executable, str(SCRIPT), "repair", "--writer", str(self.fake),
+                                   "--run", base["run_dir"], "--findings", str(findings)],
+                                  env=repair_env, capture_output=True, text=True, check=False)
+        self.assertEqual(repaired.returncode, 0, repaired.stdout)
+        self.assertIn("保存方式は未定。", self.output.read_text())
+
+    def test_readonly_default_state_falls_back_to_private_tmp_and_explicit_xdg_fails_cleanly(self):
+        fake_home = self.root / "ro-home"
+        (fake_home / ".local/state/agy-writer/runs").mkdir(parents=True)
+        fake_tmp = self.root / "tmp"
+        fake_tmp.mkdir()
+        orig_mkdtemp = writer.tempfile.mkdtemp
+        def ro_primary_mkdtemp(*, prefix="", dir=None):
+            if dir is not None and Path(dir).is_relative_to(fake_home):
+                raise OSError(writer.errno.EROFS, "Read-only file system", str(dir))
+            return orig_mkdtemp(prefix=prefix, dir=dir)
+        with (patch.object(writer.Path, "home", return_value=fake_home),
+              patch.object(writer.tempfile, "gettempdir", return_value=str(fake_tmp)),
+              patch.object(writer.tempfile, "mkdtemp", side_effect=ro_primary_mkdtemp)):
+            run = writer.create_run_dir("20261209T000000-", env={})
+            expected_root = fake_tmp / f"agy-writer-{os.getuid()}"
+            self.assertTrue(run.is_relative_to(expected_root / "runs"))
+            self.assertEqual(expected_root.stat().st_mode & 0o777, 0o700)
+            with self.assertRaises(OSError):
+                writer.create_run_dir("20261209T000000-", env={"XDG_STATE_HOME": str(fake_home / ".local/state")})
+            os.chmod(expected_root, 0o777)
+            try:
+                with self.assertRaisesRegex(ValueError, "Unsafe fallback"):
+                    writer.create_run_dir("20261209T000000-", env={})
+            finally:
+                os.chmod(expected_root, 0o700)
 
 
 if __name__ == "__main__":

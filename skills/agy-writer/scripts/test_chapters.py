@@ -81,7 +81,13 @@ class ChapterTests(unittest.TestCase):
         source = self.root / "source.py"
         source.write_text("state = 'ready'\n")
         code, base = self.invoke(extra=["--spec", str(spec), "--repo", str(self.root),
-                                        "--excerpt", "source.py:1-1"])
+                                        "--excerpt", "source.py:1-99"],
+                                 environment={"AGY_WRITER_SUBAGENT": "1"})
+        self.assertEqual((code, base["status"]), (1, "failed"))
+        self.assertEqual(self.calls(), [])
+        code, base = self.invoke(extra=["--spec", str(spec), "--repo", str(self.root),
+                                        "--excerpt", "source.py:1-99", "--final-deliverable"],
+                                 environment={"AGY_WRITER_SUBAGENT": "1"})
         self.assertEqual(code, 0, base)
         run = Path(base["run_dir"])
         expected_spec = "FILE_SPEC_ONLY\n\nINLINE_SPEC_ONLY"
@@ -103,7 +109,8 @@ class ChapterTests(unittest.TestCase):
         for before in ("initial A", "fixed A"):
             findings.write_text(json.dumps([{"before": before, "evidence": "Original condition",
                                              "issue": "Condition changed"}]))
-            code, result = self.invoke(operation="repair", extra=["--run", str(run), "--findings", str(findings)])
+            code, result = self.invoke(operation="repair", extra=["--run", str(run), "--findings", str(findings)],
+                                       environment={"AGY_WRITER_SUBAGENT": "1"})
             self.assertEqual((code, result["status"]), (0, "needs_review"))
             run = Path(result["run_dir"])
             self.assertEqual((run / "packet.md").read_text(), material)
@@ -133,7 +140,7 @@ class ChapterTests(unittest.TestCase):
             (original, ["--spec", str(self.output)]),
             (original, ["--repo", str(self.root / "missing")]),
             (original, ["--excerpt", str(source) + ":0-1"]),
-            (original, ["--excerpt", str(source) + ":1-3"]),
+            (original, ["--excerpt", str(source) + ":3-4"]),
             (original, ["--excerpt", str(source) + ":1-x"]),
             (original, ["--excerpt", str(self.root / "missing.py")]),
             (original, ["--excerpt", str(sensitive)]),
